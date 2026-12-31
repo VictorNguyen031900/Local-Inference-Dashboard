@@ -37,37 +37,46 @@ nothing is exposed to the network.
 - **Request log** — every generation the server sees: prompt size, fresh vs
   cached tokens, prefill and decode rates, end-to-end tok/s, duration
 
-### `/anatomy` — Live model structure
+### `/anatomy` — Identity & live flow
 
-The model's actual anatomy, not a metaphor:
+Two registers, one page — designed to work with **any** local llama.cpp
+model, MoE or dense:
 
-- **Layer stack** — the real layers from the GGUF metadata (e.g. 41 for
-  Qwen4-35B-A3B), colored by attention type: recurrent/linear, sliding-window,
-  or full. MoE blocks are marked with the real expert counts (`256→8`) and a
-  shared-expert sliver; compression ratios, PLE, and GQA head counts appear in
-  hover tooltips.
-- **Prefill sweep** — a wave climbs the stack at the measured prefill rate;
-  the cached part of the context is skipped, so KV-cache reuse is visible.
-- **Decode loop** — the autoregressive loop (output → back to input) pulses at
-  the real tok/s (one orbit = 10 tokens).
-- **Draft head** — MTP or an external draft model (e.g. Muse Glimmer's
-  DFlash), flickering at the live speculative-decode acceptance rate.
-- **Context-window bar** — the runtime context window as used vs. free, with
-  the last turn's fresh-vs-cached split and per-turn growth ticks.
-- **Vision encoder** — shown (statically, never faking motion) when the server
-  was started with `--mmproj`.
-- **Agent ribbon** — real `/pulse` stage events and recent generations as
-  prefill▸decode bars, width proportional to time.
+- **Identity card** (left) — a static spec sheet parsed from the model's GGUF
+  metadata: name, architecture, layer count, MoE configuration (`256 → 8 per
+  token`) or *dense*, attention layout (recurrent / sliding-window / uniform,
+  Q vs KV head counts, sparse indexers), max context, model file + size,
+  draft head (built-in MTP or an external drafter like DFlash), and vision
+  projector. Facts the metadata doesn't declare render as `—` — nothing is
+  invented.
+- **Flow pipeline** (center) — the inference pipeline as it actually runs,
+  with **no structural assumptions**, so it renders identically for every
+  model:
+  - **Context bar** — the runtime window as resident tokens: blue = KV-cached
+    (skipped, no recompute), green = fresh, with per-turn growth ticks.
+  - **Ingestion** — fresh tokens stream into the model at the *measured*
+    prefill rate; the cached prefix visibly does no work (KV-cache reuse).
+  - **Model box** — a labeled *black box* showing only the real phase
+    (`ingesting` / `producing` / `idle`) and live rates. It is deliberately
+    not drawn with internals, because internals are not observable.
+  - **Production** — tokens stream out at the real decode rate with a live
+    per-request counter, plus the autoregressive return loop (1 orbit =
+    10 tokens).
+- **Right rail** — live signals (prefill / decode / e2e tok/s, cache reuse,
+  spec acceptance, GPU load) and the agent-event chips.
+- **Bottom ribbon** — recent generations as prefill▸decode bars, width
+  proportional to time.
 
-The view adapts to whatever the model file declares: dense models show no MoE
-markers, models without a draft head show a plain output head, and sliding-
-window patterns render per-layer. It has been validated against both
-`qwen4exp` (Qwen4-35B-A3B) and `muse-glimmer` (Muse Glimmer 1.5 30B) metadata.
+Switching models in Studio is handled automatically: the metadata cache is
+keyed on the model file path, and the page re-parses as soon as `/mind`
+reports a new path. Verified against real metadata for `qwen4exp` (Qwen4-35B,
+MoE + recurrent), `muse-glimmer` (dense + sliding window + DFlash drafter),
+`gemma4` (dense + sliding + vision + MTP draft), `nemochonk` (512-expert MoE),
+and a no-layer-count image model (graceful `—` rows).
 
-**Honesty note:** the skeleton is the model's real architecture and the motion
-is driven by real measurements — but it is *not* a map of internal activations
-or "thoughts", which cannot be observed from outside the server. The page says
-so itself.
+**Honesty note:** the card is parsed facts and the flow is driven by real
+measurements — but neither is a map of internal activations or "thoughts",
+which cannot be observed from outside the server. The page says so itself.
 
 ## HTTP API
 
@@ -77,7 +86,7 @@ The dashboard's own server (port 8000):
 |---|---|---|
 | `/stats` | GET | Latest sample + 10-min history + request log |
 | `/mind` | GET | Fast (500 ms) snapshot: phase, live tok/s, cache/spec ratios, context window, events, requests |
-| `/anatomy-data` | GET | Parsed GGUF metadata for the anatomy view (cached; 503 if the model can't be read) |
+| `/anatomy-data` | GET | Parsed GGUF metadata for the anatomy view (cached per model path; 503 if the model can't be read) |
 | `/pulse` | POST | `{"stage": "...", "detail": "..."}` — stage events for the agent ribbon (`input`, `memory`, `reasoning`, `knowledge`, `decision`, `response`) |
 | `/demo?tokens=N` | GET | Fires a throwaway generation (50–4000 tokens) so the views have activity to show |
 | `/brain` | GET | Retired symbolic view — redirects to `/anatomy` |

@@ -1,161 +1,187 @@
 "use strict";
 
-// Live anatomy view: the model's REAL structure (parsed from GGUF metadata
-// by the server) with live signals from llama-server driving the motion.
+// Live anatomy view, two registers:
 //
-// Honesty note: the skeleton is the actual architecture — layer count,
-// attention types, MoE configuration all come from the model file. The
-// animation shows pipeline phases (prefill sweep, decode loop) at measured
-// rates. Internal activations are not observable and are not depicted.
+// 1. IDENTITY CARD (left) — static facts parsed from the model's GGUF
+//    metadata. Unknown facts render as "—"; nothing is invented.
+// 2. FLOW PIPELINE (center) — the inference pipeline as it actually runs:
+//    context window → ingestion (prefill) → model (black box: internals are
+//    not observable) → production (decode) → autoregressive loop. Every
+//    motion is driven by measured signals from llama-server, and the flow
+//    renders identically for ANY model — MoE or dense, any architecture —
+//    because it makes no structural assumptions.
 
-const canvas = document.getElementById("stack-canvas");
+const canvas = document.getElementById("flow-canvas");
 const ctx = canvas.getContext("2d");
-const tooltipEl = document.getElementById("tooltip");
 const phaseBadge = document.getElementById("phase-badge");
 
 const C = {
-  recurrent: "#39c5cf",
-  sliding: "#f0883e",
-  full: "#58a6ff",
-  moe: "#d29922",
-  shared: "#bc8cff",
-  embed: "#3fb950",
-  mtp: "#3fb950",
-  vision: "#db61a2",
+  cached: "#58a6ff",
+  fresh: "#3fb950",
+  decode: "#3fb950",
+  prefill: "#58a6ff",
   dim: "#939cab",
-  grid: "#232a35",
+  track: "rgba(35, 42, 53, 0.45)",
+  boxFill: "#141922",
+  boxBorder: "#232a35",
 };
 
 let W = 0;
 let H = 0;
-let meta = null; // parsed GGUF metadata
+let meta = null; // parsed GGUF metadata (null = unavailable)
 let mind = null; // latest /mind payload
+let lastModelPath = null; // for model-switch detection
 let lastFrame = performance.now();
-let mouse = { x: -1, y: -1 };
-let hovered = null;
-let waveFlash = 0; // brief flash when a prefill completes
-let prevPhase = "idle";
-let loopPhase = 0; // decode loop: 1 revolution = 10 tokens
-let anim = { prefill: 0, decode: 0 }; // smoothed activity levels
+let anim = { prefill: 0, decode: 0 }; // smoothed phase levels
+let loopPhase = 0; // orbit parameter: 1 revolution = 10 tokens
+let pIn = []; // ingestion particles
+let pOut = []; // production particles
+let spawnIn = 0;
+let spawnOut = 0;
 
 // --- data loading -------------------------------------------------------------
 
 async function loadAnatomy() {
+  let data = null;
   try {
     const res = await fetch("/anatomy-data", { cache: "no-store" });
-    if (res.ok) {
-      meta = await res.json();
-      const I = info();
-      const bits = [];
-      if (meta.model) bits.push(meta.model);
-      if (meta.arch) bits.push(meta.arch);
-      if (I && I.n) bits.push(`${I.n} layers`);
-      if (I && I.experts) bits.push(`MoE ${I.experts}→${I.expertUsed}`);
-      else if (I && I.ffn) bits.push("dense");
-      const label = document.getElementById("model-label");
-      if (label) label.textContent = bits.join(" · ");
-    }
+    if (res.ok) data = await res.json();
   } catch {
-    /* retry on next poll */
+    /* transient: retry on next poll */
   }
+  // On failure, drop stale metadata — showing the PREVIOUS model's facts
+  // after a switch would be exactly the bug this view exists to avoid.
+  meta = data;
+  updateCard();
 }
 
 async function pollMind() {
   try {
     const res = await fetch("/mind", { cache: "no-store" });
-    if (res.ok) {
-      mind = await res.json();
-      updateRail();
-      updateRibbon();
+    if (!res.ok) return;
+    mind = await res.json();
+    if (mind.model_path !== lastModelPath) {
+      lastModelPath = mind.model_path;
+      loadAnatomy(); // model switched underneath us
     }
+    updateCard(); // name fallback uses mind.model_path
+    updateSignals();
+    updateChips();
+    updateTimeline();
   } catch {
     /* keep last snapshot */
   }
 }
 
-// --- model model ----------------------------------------------------------------
+// --- identity card ----------------------------------------------------------------
 
-// Everything here derives from the parsed GGUF metadata served by /anatomy-data:
-// {model, arch, meta, vision?, draft?}. meta keys are "<arch>.*", so this works
-// for any llama.cpp architecture — qwen4exp, muse-glimmer, llama, and so on.
-// Features the model doesn't have simply don't render.
+function fmtK(n) {
+  if (n == null) return "–";
+  if (n >= 100000) return `${Math.round(n / 1000)}k`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
 
-function info() {
-  if (!meta) return null;
+function fmtBytes(b) {
+  if (b == null) return "?";
+  if (b >= 1e9) return `${(b / 1e9).toFixed(1)} GB`;
+  if (b >= 1e6) return `${(b / 1e6).toFixed(0)} MB`;
+  return `${b} B`;
+}
+
+function setD(id, text, title) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text;
+  if (title !== undefined) el.title = title;
+}
+
+function updateCard() {
+  const FACT_IDS = [
+    "f-layers", "f-experts", "f-attention", "f-context",
+    "f-file", "f-draft", "f-vision",
+  ];
+
+  if (!meta) {
+    let name = "waiting for model…";
+    if (mind && mind.model_path) name = mind.model_path.split("/").pop();
+    setD("card-name", name);
+    setD("card-arch", mind ? "metadata unavailable — flow below still live" : "\u00a0");
+    for (const id of FACT_IDS) setD(id, "—", undefined);
+    setD("model-label", "");
+    return;
+  }
+
   const m = meta.meta;
   const p = `${meta.arch}.`;
-  const recurrent = m[p + "attention.recurrent_layers"] || null;
-  const slidingPat = m[p + "attention.sliding_window_pattern"] || null;
-  return {
-    n: m[p + "block_count"] || 0,
-    heads: m[p + "attention.head_count"] || 0,
-    kv: m[p + "attention.head_count_kv"] || 0,
-    experts: m[p + "expert_count"] || 0,
-    expertUsed: m[p + "expert_used_count"] || 0,
-    ffn: m[p + "feed_forward_length"] || 0,
-    indexer: m[p + "attention.indexer.top_k"] || 0,
-    mtp: m[p + "nextn_predict_layers"] || 0,
-    slidingWin: m[p + "attention.sliding_window"] || 0,
-    recurrent,
-    slidingPat,
-    compress: m[p + "attention.compress_ratios"] || null,
-    ple: m[p + "ple.layers"] || null,
-    interval: m[p + "full_attention_interval"] || 0,
-    attnMode: recurrent ? "recurrent" : slidingPat ? "sliding" : "uniform",
-  };
+  const n = m[p + "block_count"];
+
+  setD("card-name", m["general.name"] || meta.model || "unknown model");
+  setD("card-arch", [meta.arch, m["general.size_label"]].filter(Boolean).join(" · "));
+
+  setD("f-layers", n != null ? String(n) : "—");
+
+  const experts = m[p + "expert_count"];
+  if (experts) {
+    setD("f-experts", `${experts} → ${m[p + "expert_used_count"] || "?"} / token (MoE)`);
+  } else {
+    setD("f-experts", n != null ? "dense (no MoE)" : "—");
+  }
+
+  // attention: describe whatever the metadata declares
+  const heads = m[p + "attention.head_count"];
+  const kv = m[p + "attention.head_count_kv"];
+  const rec = m[p + "attention.recurrent_layers"];
+  const slap = m[p + "attention.sliding_window_pattern"];
+  const swin = m[p + "attention.sliding_window"];
+  const a = [];
+  if (Array.isArray(rec)) {
+    a.push(`${rec.filter(Boolean).length} recurrent + ${rec.filter((x) => !x).length} full`);
+  } else if (Array.isArray(slap)) {
+    a.push(
+      `sliding ${swin ? fmtK(swin) : ""} ×${slap.filter(Boolean).length}` +
+        ` + full ×${slap.filter((x) => !x).length}`
+    );
+  } else if (n) {
+    a.push(`uniform ×${n}`);
+  }
+  // head counts can be scalars or per-layer arrays — summarize, never dump
+  const fmtHeads = (v) =>
+    Array.isArray(v)
+      ? [...new Set(v)].sort((x, y) => x - y).join("/")
+      : v != null
+        ? String(v)
+        : "?";
+  if (heads) a.push(`${fmtHeads(heads)} Q / ${fmtHeads(kv)} KV`);
+  const idx = m[p + "attention.indexer.top_k"];
+  if (idx) a.push(`indexer top-${idx}`);
+  setD("f-attention", a.length ? a.join(" · ") : "—");
+
+  const ctxMax = m[p + "context_length"] || m["general.context_length"];
+  setD("f-context", ctxMax ? `${fmtK(ctxMax)} max` : "—");
+
+  if (meta.file && meta.file.name) {
+    setD("f-file", `${meta.file.name} · ${fmtBytes(meta.file.bytes)}`, meta.file.name);
+  } else {
+    setD("f-file", "—");
+  }
+
+  if (meta.draft) {
+    setD("f-draft", `${meta.draft.arch} · ${meta.draft.layers || "?"} layers`);
+  } else if (m[p + "nextn_predict_layers"]) {
+    setD("f-draft", `built-in MTP ×${m[p + "nextn_predict_layers"]}`);
+  } else {
+    setD("f-draft", "none");
+  }
+
+  setD("f-vision", meta.vision ? "yes (mmproj)" : "no");
+
+  const bits = [meta.model, meta.arch];
+  if (n != null) bits.push(`${n} layers`);
+  setD("model-label", bits.filter(Boolean).join(" · "));
 }
 
-function layers() {
-  const I = info();
-  if (!I) return [];
-  const out = [];
-  for (let i = 0; i < I.n; i++) {
-    let type = "full";
-    if (I.attnMode === "recurrent") type = I.recurrent[i] ? "recurrent" : "full";
-    else if (I.attnMode === "sliding") type = I.slidingPat[i] ? "sliding" : "full";
-    out.push({
-      index: i,
-      type,
-      compress: I.compress ? I.compress[i] || 0 : 0,
-      ple: I.ple ? I.ple.includes(i) : false,
-    });
-  }
-  return out;
-}
-
-// The head at the top of the stack: built-in MTP, an external draft model
-// (--model-draft, e.g. Muse Glimmer's DFlash drafter), or a plain output head.
-function headInfo() {
-  const I = info();
-  if (!I) return null;
-  if (I.mtp) {
-    return {
-      title: "MTP draft head",
-      lines: ["built-in multi-token prediction", "flicker = live acceptance rate"],
-      label: "MTP head",
-    };
-  }
-  if (meta && meta.draft) {
-    const d = meta.draft;
-    return {
-      title: `${d.arch} draft head`,
-      lines: [
-        `separate draft model (${d.model})`,
-        "speculative decoding · flicker = live acceptance rate",
-      ],
-      label: `${d.arch} drafter`,
-    };
-  }
-  return {
-    title: "Output head",
-    lines: ["next-token logits", "no draft model loaded — plain autoregression"],
-    label: "output head",
-  };
-}
-
-// --- canvas layout ----------------------------------------------------------------
-
-let rects = []; // hover targets: {kind, ...geometry, title, lines[]}
+// --- flow geometry -----------------------------------------------------------------
 
 function resize() {
   const dpr = window.devicePixelRatio || 1;
@@ -166,108 +192,18 @@ function resize() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
-function layout() {
-  const ls = layers();
-  const n = ls.length || 41;
-  const I = info();
-  const head = headInfo();
-  const vision = !!(meta && meta.vision);
-  const moe = I && I.experts > 0;
-  const topM = 74; // head + loop clearance
-  const botM = vision ? 78 : 64; // embedding (+ vision block) + legend
-  const stackH = Math.max(60, H - topM - botM);
-  const gap = Math.min(3, stackH / n * 0.25);
-  const barH = Math.max(2, stackH / n - gap);
-  const barW = Math.min(300, Math.max(140, W * 0.3));
-  const cx = W * 0.42;
-  const embedH = 14;
-  const embedY = H - botM + 18; // embedding bar top
-  const mtpY = topM - 34;
-
-  rects = [];
-  const positions = [];
-  for (let i = 0; i < n; i++) {
-    // layer 0 at the bottom, growing upward
-    const y = embedY - (i + 1) * (barH + gap) - 6;
-    positions.push(y);
-    const L = ls[i] || { index: i, type: "full", compress: 0, ple: false };
-    const color =
-      L.type === "recurrent" ? C.recurrent : L.type === "sliding" ? C.sliding : C.full;
-    const lines = [];
-    if (L.type === "recurrent") lines.push("recurrent (linear) attention");
-    else if (L.type === "sliding")
-      lines.push(`sliding-window attention · window ${I.slidingWin}`);
-    else lines.push(L.compress ? `full attention · KV ×${L.compress} compressed` : "full attention");
-    if (moe) {
-      lines.push(`MoE ${I.experts}→${I.expertUsed} + shared expert`);
-    } else if (I && I.ffn) {
-      lines.push(`dense FFN · width ${I.ffn}`);
-    }
-    if (I && I.heads) {
-      lines.push(
-        `GQA ${I.heads}/${I.kv} heads` +
-          (I.indexer ? ` · indexer top-${I.indexer}` : "")
-      );
-    }
-    if (L.ple) lines.push("PLE: per-layer input embedding");
-    rects.push({
-      kind: "layer",
-      layerIndex: i,
-      x: cx - barW / 2,
-      y,
-      w: barW,
-      h: barH,
-      title: `Layer ${i}`,
-      lines,
-      color,
-    });
-  }
-  const embedLines = ["all tokens start and end here"];
-  if (I && I.ple && I.ple.length) embedLines.push("PLE feeds a per-layer input into layer 1");
-  rects.push({
-    kind: "embed",
-    x: cx - barW / 2 - 20,
-    y: embedY,
-    w: barW + 40,
-    h: embedH,
-    title: "Token embedding",
-    lines: embedLines,
-    color: C.embed,
-  });
-  if (vision) {
-    rects.push({
-      kind: "vision",
-      x: cx - barW / 2 - 20,
-      y: embedY + embedH + 6,
-      w: barW + 40,
-      h: 8,
-      title: "Vision encoder (mmproj)",
-      lines: [
-        "image/video input projector",
-        "idle in text-only sessions — no activity is simulated",
-      ],
-      color: C.vision,
-    });
-  }
-  rects.push({
-    kind: "mtp",
-    x: cx - 16,
-    y: mtpY - 16,
-    w: 32,
-    h: 32,
-    title: head ? head.title : "Output head",
-    lines: head ? head.lines : ["next-token logits"],
-    color: C.mtp,
-  });
-
-  return {
-    ls, n, cx, barW, barH, gap, positions, embedY, embedH, mtpY,
-    stackTop: positions[positions.length - 1],
-    moe, vision, head,
-  };
+function flowGeom() {
+  const boxW = Math.max(130, Math.min(220, W * 0.22));
+  const boxH = 100;
+  const boxX = W * 0.5 - boxW / 2;
+  const boxY = H * 0.4 - boxH / 2;
+  const barX = 34;
+  const barW = Math.max(60, boxX - 84 - barX);
+  const barY = H * 0.4 - 10;
+  const barH = 20;
+  const loopY = Math.min(H - 46, H * 0.74);
+  return { boxW, boxH, boxX, boxY, barX, barW, barY, barH, loopY };
 }
-
-// --- drawing ------------------------------------------------------------------------
 
 function bez(p0, p1, p2, p3, t) {
   const it = 1 - t;
@@ -277,252 +213,294 @@ function bez(p0, p1, p2, p3, t) {
   };
 }
 
-function draw(now, dt) {
+// --- flow rendering ------------------------------------------------------------------
+
+function drawFlow(now, dt) {
   ctx.clearRect(0, 0, W, H);
-  const L = layout();
+  const G = flowGeom();
   const phase = mind ? mind.phase : "unknown";
   const tps = mind && mind.tps != null ? mind.tps : 0;
+  const prefillTps = mind && mind.prefill_tps != null ? mind.prefill_tps : 0;
   const open = mind && mind.requests ? mind.requests.open : null;
+  const completed = (mind && mind.requests && mind.requests.completed) || [];
+  const last = completed.length ? completed[completed.length - 1] : null;
 
-  // smoothed activity targets
-  const tPrefill = phase === "prefill" ? 1 : 0;
-  const tDecode = phase === "decoding" ? 1 : 0;
-  anim.prefill += (tPrefill - anim.prefill) * Math.min(1, dt * 5);
-  anim.decode += (tDecode - anim.decode) * Math.min(1, dt * 5);
+  anim.prefill += ((phase === "prefill" ? 1 : 0) - anim.prefill) * Math.min(1, dt * 5);
+  anim.decode += ((phase === "decoding" ? 1 : 0) - anim.decode) * Math.min(1, dt * 5);
 
-  const stackH = L.embedY - L.stackTop;
-  const spec = mind && mind.spec_accept != null ? mind.spec_accept : null;
+  const phaseColor =
+    phase === "prefill" ? C.prefill : phase === "decoding" ? C.decode : C.dim;
 
-  // --- decode loop (behind everything) ---
-  const loopRight = L.cx + L.barW / 2 + 90;
-  const p0 = { x: L.cx + 18, y: L.mtpY };
-  const p1 = { x: loopRight, y: L.mtpY };
-  const p2 = { x: loopRight, y: L.embedY + 7 };
-  const p3 = { x: L.cx + L.barW / 2 + 24, y: L.embedY + 7 };
-  ctx.strokeStyle = C.mtp;
-  ctx.globalAlpha = 0.12 + 0.35 * anim.decode;
+  // --- context window bar (input side) ---
+  const windowTok =
+    (mind && mind.context_window) ||
+    (meta ? meta.meta[`${meta.arch}.context_length`] || meta.meta["general.context_length"] : 0) ||
+    0;
+  const rec = open || last;
+  let total = rec ? rec.context_tokens : null;
+  if (total == null) {
+    // Fully-cached requests can lack a context total; walk back to the
+    // last known one (the resident window only grows between turns).
+    for (let i = completed.length - 1; i >= 0; i--) {
+      if (completed[i].context_tokens) {
+        total = completed[i].context_tokens;
+        break;
+      }
+    }
+  }
+  const fresh = open ? open.fresh_prompt || 0 : last ? last.prompt_tokens || 0 : 0;
+  const cached = total != null ? Math.max(0, total - fresh) : 0;
+
+  ctx.font = "10px system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.globalAlpha = 0.85;
+  ctx.fillStyle = C.dim;
+  fitText("context window (tokens resident)", G.barX, G.barY - 10, G.boxX - 10);
+
+  // track
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = C.track;
+  ctx.beginPath();
+  ctx.roundRect(G.barX, G.barY, G.barW, G.barH, 4);
+  ctx.fill();
+  ctx.strokeStyle = C.boxBorder;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  if (total && windowTok) {
+    const cachedPx = Math.min(G.barW, (cached / windowTok) * G.barW);
+    const freshPx = Math.min(G.barW - cachedPx, (fresh / windowTok) * G.barW);
+    ctx.fillStyle = C.cached;
+    ctx.globalAlpha = 0.75;
+    ctx.beginPath();
+    ctx.roundRect(G.barX, G.barY, Math.max(1, cachedPx), G.barH, [4, 0, 0, 4]);
+    ctx.fill();
+    ctx.fillStyle = C.fresh;
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.roundRect(G.barX + cachedPx, G.barY, Math.max(1, freshPx), G.barH, [0, 4, 4, 0]);
+    ctx.fill();
+    // growth ticks from recent requests
+    ctx.globalAlpha = 0.6;
+    ctx.fillStyle = "#d29922";
+    for (const r of completed.slice(-8)) {
+      if (!r.context_tokens) continue;
+      const tx = G.barX + Math.min(1, r.context_tokens / windowTok) * G.barW;
+      ctx.fillRect(tx, G.barY - 3, 1, 3);
+    }
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = C.dim;
+    ctx.textAlign = "left";
+    fitText(
+      `${fmtK(total)} / ${fmtK(windowTok)} resident`,
+      G.barX, G.barY + G.barH + 16, G.boxX - 10
+    );
+    ctx.globalAlpha = 0.55;
+    fitText(
+      "blue = KV-cached (skipped) · green = fresh",
+      G.barX, G.barY + G.barH + 30, G.boxX - 10
+    );
+  } else {
+    ctx.globalAlpha = 0.6;
+    ctx.fillStyle = C.dim;
+    ctx.textAlign = "left";
+    fitText("no request seen yet", G.barX, G.barY + G.barH + 16, G.boxX - 10);
+  }
+
+  // --- autoregressive loop (output → input), universal to generation ---
+  const p0 = { x: G.boxX + G.boxW * 0.78, y: G.boxY + G.boxH };
+  const p3 = { x: G.barX + G.barW * 0.5, y: G.barY + G.barH + 10 };
+  const p1 = { x: p0.x, y: G.loopY };
+  const p2 = { x: p3.x, y: G.loopY };
+  ctx.strokeStyle = C.decode;
+  ctx.globalAlpha = 0.14 + 0.3 * anim.decode;
   ctx.lineWidth = 1.2;
   ctx.beginPath();
   ctx.moveTo(p0.x, p0.y);
   ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
   ctx.stroke();
+  // arrowhead at the input end
+  ctx.globalAlpha = 0.3 + 0.4 * anim.decode;
+  ctx.fillStyle = C.decode;
+  ctx.beginPath();
+  ctx.moveTo(p3.x, p3.y - 2);
+  ctx.lineTo(p3.x - 4, p3.y + 6);
+  ctx.lineTo(p3.x + 4, p3.y + 6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalAlpha = 0.6;
+  ctx.fillStyle = C.dim;
+  ctx.textAlign = "center";
+  ctx.fillText(
+    "autoregressive loop · 1 orbit = 10 tokens",
+    (p0.x + p3.x) / 2, G.loopY - 8
+  );
 
+  // orbiting particles while decoding
   if (anim.decode > 0.05 && tps > 0) {
-    loopPhase += dt * (tps / 10); // one revolution = 10 tokens
+    loopPhase += dt * (tps / 10);
     for (const off of [0, 0.33, 0.66]) {
       const t = (loopPhase + off) % 1;
-      const p = bez(p0, p1, p2, p3, t);
-      const flicker = spec == null ? 1 : 0.55 + 0.45 * Math.abs(Math.sin(now * 9 + off * 20)) * spec + (1 - spec) * 0.3;
-      ctx.globalAlpha = Math.min(1, anim.decode) * 0.9 * flicker;
-      ctx.fillStyle = C.mtp;
-      ctx.shadowBlur = 10;
-      ctx.shadowColor = C.mtp;
+      const q = bez(p0, p1, p2, p3, t);
+      ctx.globalAlpha = Math.min(1, anim.decode) * 0.9;
+      ctx.fillStyle = C.decode;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
+      ctx.arc(q.x, q.y, 2.5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.shadowBlur = 0;
-    }
-    ctx.globalAlpha = 0.75;
-    ctx.fillStyle = C.dim;
-    ctx.font = "10px system-ui, sans-serif";
-    ctx.textAlign = "left";
-    ctx.fillText("1 orbit = 10 tokens", loopRight + 10, (L.mtpY + L.embedY) / 2);
-  }
-
-  // --- layer stack ---
-  const ls = layers();
-  const layerRects = rects.filter((r) => r.kind === "layer");
-  const freshDone = open ? open.fresh_prompt || 0 : 0;
-  // The exact fresh count is real; the wave POSITION is an estimate — the
-  // total prompt size isn't known until prefill finishes, so we approximate
-  // it from how big recent turns' fresh prompts have been.
-  const recentFresh = ((mind && mind.requests && mind.requests.completed) || [])
-    .slice(-8)
-    .map((r) => r.prompt_tokens || 0)
-    .filter((n) => n > 0)
-    .sort((a, b) => a - b);
-  const medianFresh = recentFresh.length
-    ? recentFresh[Math.floor(recentFresh.length / 2)]
-    : 0;
-  const estTotal = Math.max(freshDone, medianFresh, 256);
-  const waveP =
-    phase === "prefill"
-      ? Math.min(1, freshDone / estTotal)
-      : anim.prefill > 0.5
-        ? 1
-        : 0;
-
-  for (const r of layerRects) {
-    const relY = (L.embedY - r.y - r.h) / stackH; // 0 bottom → 1 top
-    const lit =
-      phase === "prefill"
-        ? relY <= waveP
-          ? 1
-          : 0.18
-        : 0.3 + 0.7 * anim.decode;
-    const breathe = 0.04 * Math.sin(now * 1.2 + r.layerIndex * 0.4);
-    const alpha = Math.max(0.12, Math.min(1, lit + breathe));
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = r.color;
-    roundRect(r.x, r.y, r.w, r.h, 2);
-    ctx.fill();
-    if (!L.moe) continue;
-    // MoE marker + shared-expert sliver (only when the model has experts)
-    ctx.globalAlpha = alpha * 0.9;
-    ctx.fillStyle = C.moe;
-    ctx.fillRect(r.x + r.w + 4, r.y + r.h / 2 - 1.5, 3, 3);
-    ctx.fillStyle = C.shared;
-    ctx.fillRect(r.x + r.w + 9, r.y + 1, 2, r.h - 2);
-  }
-
-  // full-attention ×N badges, PLE markers, layer index labels
-  ctx.font = "9px system-ui, sans-serif";
-  for (const r of layerRects) {
-    const Lr = ls[r.layerIndex];
-    if (!Lr) continue;
-    if (Lr.type !== "recurrent" && Lr.compress) {
-      ctx.globalAlpha = 0.7;
-      ctx.fillStyle = C.dim;
-      ctx.textAlign = "left";
-      ctx.fillText(`×${Lr.compress}`, r.x + r.w + 14, r.y + r.h / 2 + 3);
-    }
-    if (Lr.ple) {
-      ctx.globalAlpha = 0.9;
-      ctx.fillStyle = C.embed;
-      ctx.beginPath();
-      ctx.arc(r.x - 10, r.y + r.h / 2, 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    if (r.layerIndex % 8 === 0) {
-      ctx.globalAlpha = 0.55;
-      ctx.fillStyle = C.dim;
-      ctx.textAlign = "right";
-      ctx.fillText(`L${r.layerIndex}`, r.x - 18, r.y + r.h / 2 + 3);
     }
   }
 
-  // --- prefill wave ---
-  if (phase === "prefill" || waveFlash > 0) {
-    const y = L.embedY - waveP * stackH;
-    const grad = ctx.createLinearGradient(0, y - 10, 0, y + 10);
-    grad.addColorStop(0, "rgba(88,166,255,0)");
-    grad.addColorStop(0.5, `rgba(88,166,255,${0.55 * Math.max(anim.prefill, waveFlash)})`);
-    grad.addColorStop(1, "rgba(88,166,255,0)");
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = grad;
-    ctx.fillRect(L.cx - L.barW / 2 - 26, y - 10, L.barW + 70, 20);
-    ctx.fillStyle = "#58a6ff";
-    ctx.font = "10px system-ui, sans-serif";
-    ctx.textAlign = "left";
-    ctx.fillText(`${freshDone} fresh tokens`, L.cx + L.barW / 2 + 24, y + 3);
-    if (waveFlash > 0) waveFlash = Math.max(0, waveFlash - dt * 2.5);
+  // --- ingestion particles (prefill: fresh tokens → model) ---
+  const inRate = phase === "prefill" && fresh > 0 ? Math.min(40, prefillTps / 8) : 0;
+  spawnIn += inRate * dt;
+  while (spawnIn >= 1 && pIn.length < 240) {
+    spawnIn -= 1;
+    const cachedPx = total && windowTok ? Math.min(G.barW, (cached / windowTok) * G.barW) : 0;
+    const freshPx = total && windowTok ? Math.min(G.barW - cachedPx, (fresh / windowTok) * G.barW) : 0;
+    const sx = G.barX + cachedPx + Math.random() * Math.max(2, freshPx);
+    pIn.push({
+      t: 0,
+      x0: sx,
+      y0: G.barY + G.barH / 2 + (Math.random() - 0.5) * 8,
+      x1: G.boxX - 4,
+      y1: G.boxY + G.boxH / 2 + (Math.random() - 0.5) * (G.boxH * 0.5),
+    });
+  }
+  if (spawnIn >= 1) spawnIn = 0;
+  for (const q of pIn) q.t += dt / 0.8;
+  pIn = pIn.filter((q) => q.t <= 1);
+  for (const q of pIn) {
+    const x = q.x0 + (q.x1 - q.x0) * q.t;
+    const y = q.y0 + (q.y1 - q.y0) * q.t;
+    ctx.globalAlpha = 0.9 * (1 - q.t * 0.5);
+    ctx.fillStyle = C.fresh;
+    ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
   }
 
-  // --- embedding + vision + head ---
-  for (const r of rects) {
-    if (r.kind === "embed") {
-      ctx.globalAlpha = 0.5 + 0.5 * Math.max(anim.decode, anim.prefill * 0.6);
-      ctx.fillStyle = r.color;
-      roundRect(r.x, r.y, r.w, r.h, 3);
-      ctx.fill();
-    } else if (r.kind === "vision") {
-      // Static on purpose: we cannot observe image activity from outside,
-      // so this bar never fakes motion.
-      ctx.globalAlpha = 0.3;
-      ctx.fillStyle = r.color;
-      roundRect(r.x, r.y, r.w, r.h, 2);
-      ctx.fill();
-    } else if (r.kind === "mtp") {
-      const glow = Math.min(1, tps / 100);
-      ctx.globalAlpha = 0.35 + 0.65 * Math.max(glow, anim.decode * 0.7);
-      ctx.shadowBlur = 6 + 18 * glow;
-      ctx.shadowColor = r.color;
-      ctx.fillStyle = r.color;
-      ctx.beginPath();
-      ctx.arc(r.x + 16, r.y + 16, 9 + 3 * glow, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.shadowBlur = 0;
-    }
+  // --- production particles (decode: model → counter) ---
+  const outX = G.boxX + G.boxW + 46;
+  const outRate = phase === "decoding" ? Math.min(40, tps / 8) : 0;
+  spawnOut += outRate * dt;
+  while (spawnOut >= 1 && pOut.length < 240) {
+    spawnOut -= 1;
+    pOut.push({
+      t: 0,
+      x0: G.boxX + G.boxW + 2,
+      y0: G.boxY + G.boxH / 2 + (Math.random() - 0.5) * (G.boxH * 0.5),
+      x1: outX + 30,
+      y1: G.boxY + G.boxH / 2 + (Math.random() - 0.5) * 40,
+    });
+  }
+  if (spawnOut >= 1) spawnOut = 0;
+  for (const q of pOut) q.t += dt / 0.9;
+  pOut = pOut.filter((q) => q.t <= 1);
+  for (const q of pOut) {
+    const x = q.x0 + (q.x1 - q.x0) * q.t;
+    const y = q.y0 + (q.y1 - q.y0) * q.t;
+    ctx.globalAlpha = 0.9 * (1 - q.t * 0.6);
+    ctx.fillStyle = C.decode;
+    ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
   }
 
-  // --- labels + legend ---
-  ctx.globalAlpha = 0.8;
+  // --- model box (black box: internals are not observable) ---
+  const activeLevel = Math.max(anim.prefill, anim.decode);
+  const pulse = activeLevel > 0.05 ? 0.5 + 0.5 * Math.sin(now * 3.2) : 0;
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = C.boxFill;
+  ctx.strokeStyle = phaseColor;
+  ctx.lineWidth = 1.5;
+  ctx.shadowBlur = 14 * activeLevel * (0.4 + 0.6 * pulse);
+  ctx.shadowColor = phaseColor;
+  ctx.beginPath();
+  ctx.roundRect(G.boxX, G.boxY, G.boxW, G.boxH, 10);
+  ctx.fill();
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  ctx.textAlign = "center";
+  const cx = G.boxX + G.boxW / 2;
+  ctx.globalAlpha = 0.75;
   ctx.fillStyle = C.dim;
   ctx.font = "10px system-ui, sans-serif";
-  if (L.vision) {
-    // labels left of their bars (the vision block occupies the space below)
-    ctx.textAlign = "right";
-    ctx.fillText("embedding", L.cx - L.barW / 2 - 28, L.embedY + L.embedH / 2 + 3);
-    ctx.fillText("vision encoder", L.cx - L.barW / 2 - 28, L.embedY + L.embedH + 13);
-  } else {
-    ctx.textAlign = "center";
-    ctx.fillText("embedding", L.cx, L.embedY + 30);
+  const boxName = (meta && (meta.meta["general.name"] || meta.model)) || "model";
+  ctx.fillText(clip(boxName, 20), cx, G.boxY + 20);
+  ctx.globalAlpha = 0.5;
+  ctx.fillText(meta ? meta.arch : "metadata unavailable", cx, G.boxY + 34);
+
+  const word =
+    phase === "prefill" ? "ingesting" :
+    phase === "decoding" ? "producing" :
+    phase === "idle" ? "idle" : "connecting…";
+  ctx.globalAlpha = 0.95;
+  ctx.fillStyle = phaseColor;
+  ctx.font = "600 14px system-ui, sans-serif";
+  ctx.fillText(word, cx, G.boxY + 58);
+
+  if (phase === "prefill" && prefillTps > 0) {
+    ctx.globalAlpha = 0.8;
+    ctx.fillStyle = C.dim;
+    ctx.font = "10px system-ui, sans-serif";
+    ctx.fillText(`${Math.round(prefillTps)} tok/s in`, cx, G.boxY + 76);
+  } else if (phase === "decoding" && tps > 0) {
+    ctx.globalAlpha = 0.8;
+    ctx.fillStyle = C.dim;
+    ctx.font = "10px system-ui, sans-serif";
+    ctx.fillText(`${tps.toFixed(1)} tok/s out`, cx, G.boxY + 76);
   }
-  ctx.textAlign = "center";
-  ctx.fillText(L.head ? L.head.label : "output head", L.cx, L.mtpY - 26);
 
-  drawLegend();
+  // --- output counter ---
+  const countRec = open || last;
+  ctx.textAlign = "left";
+  if (countRec && countRec.tokens != null) {
+    ctx.globalAlpha = open ? 1 : 0.55;
+    ctx.fillStyle = open ? C.decode : C.dim;
+    ctx.font = "600 20px system-ui, sans-serif";
+    ctx.fillText(fmtK(countRec.tokens), outX, G.boxY + G.boxH / 2 - 2);
+    ctx.globalAlpha = 0.7;
+    ctx.fillStyle = C.dim;
+    ctx.font = "10px system-ui, sans-serif";
+    ctx.fillText(open ? "tokens (live)" : "tokens (last)", outX, G.boxY + G.boxH / 2 + 14);
+  } else {
+    ctx.globalAlpha = 0.5;
+    ctx.fillStyle = C.dim;
+    ctx.font = "10px system-ui, sans-serif";
+    ctx.fillText("output tokens", outX, G.boxY + G.boxH / 2);
+  }
 
-  // phase transitions
-  if (prevPhase === "prefill" && phase !== "prefill") waveFlash = 1;
-  prevPhase = phase;
+  // --- no-server state ---
+  if (!mind) {
+    ctx.globalAlpha = 0.7;
+    ctx.fillStyle = C.dim;
+    ctx.font = "11px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("waiting for llama-server…", W / 2, H - 18);
+  }
+
   ctx.globalAlpha = 1;
 }
 
-function drawLegend() {
-  const I = info();
-  if (!I) return;
-  const items = [];
-  if (I.attnMode === "recurrent") items.push([C.recurrent, "recurrent attention"]);
-  if (I.attnMode === "sliding") items.push([C.sliding, `sliding window ${I.slidingWin}`]);
-  if (I.attnMode === "uniform") {
-    items.push([C.full, "attention"]);
-  } else {
-    items.push([C.full, I.interval ? `full attention (every ${I.interval}th)` : "full attention"]);
+function clip(s, max) {
+  if (!s) return "";
+  return s.length > max ? s.slice(0, max - 1) + "…" : s;
+}
+
+// Draw text, truncating with "…" so it never runs past maxX (the model box
+// is drawn on top and would otherwise cover overflowing labels).
+function fitText(text, x, y, maxX) {
+  const w = maxX - x;
+  if (w <= 12) return;
+  if (ctx.measureText(text).width <= w) {
+    ctx.fillText(text, x, y);
+    return;
   }
-  if (I.experts) {
-    items.push([C.moe, `MoE ${I.experts}→${I.expertUsed}`]);
-    items.push([C.shared, "shared expert"]);
-  }
-  items.push([C.embed, I.ple && I.ple.length ? "embedding / PLE" : "embedding"]);
-  if (meta && meta.vision) items.push([C.vision, "vision encoder"]);
-  ctx.font = "10px system-ui, sans-serif";
-  ctx.textAlign = "left";
-  let x = 16;
-  const y = H - 14;
-  for (const [color, label] of items) {
-    ctx.globalAlpha = 0.9;
-    ctx.fillStyle = color;
-    ctx.fillRect(x, y - 7, 8, 8);
-    ctx.fillStyle = C.dim;
-    ctx.fillText(label, x + 12, y);
-    x += 12 + ctx.measureText(label).width + 22;
-    if (x > W - 120) {
-      x = 16;
-    }
-  }
+  let s = text;
+  while (s.length > 1 && ctx.measureText(s + "…").width > w) s = s.slice(0, -1);
+  ctx.fillText(s + "…", x, y);
 }
 
-function roundRect(x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, r);
-}
+// --- rail: signals -------------------------------------------------------------------
 
-// --- rail + ribbon --------------------------------------------------------------------
-
-function fmtK(n) {
-  if (n == null) return "–";
-  if (n >= 100000) return `${Math.round(n / 1000)}k`;
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
-
-function set(id, text) {
-  const el = document.getElementById(id);
-  if (el) el.textContent = text;
-}
-
-function updateRail() {
+function updateSignals() {
   const m = mind;
   if (!m) return;
   phaseBadge.textContent = m.phase;
@@ -534,59 +512,8 @@ function updateRail() {
   const completed = (m.requests && m.requests.completed) || [];
   const last = completed.length ? completed[completed.length - 1] : null;
 
-  // context window bar
-  const arch = meta ? meta.arch : null;
-  const window_ =
-    m.context_window ||
-    (arch ? meta.meta[`${arch}.context_length`] : 0) ||
-    0;
-  const rec = open || last;
-  let total = rec ? rec.context_tokens : null;
-  if (!total) {
-    // fully-cached requests can lack a context total; walk back to the
-    // last known one (the window only grows between turns).
-    for (let i = completed.length - 1; i >= 0; i--) {
-      if (completed[i].context_tokens) {
-        total = completed[i].context_tokens;
-        break;
-      }
-    }
-  }
-  const cachedEl = document.getElementById("ctx-cached");
-  const freshEl = document.getElementById("ctx-fresh");
-  const ticksEl = document.getElementById("ctx-ticks");
-  if (total && window_) {
-    const usedPct = Math.min(100, (total / window_) * 100);
-    const fresh = open ? open.fresh_prompt || 0 : last.prompt_tokens || 0;
-    const cachedN = Math.max(0, total - fresh);
-    cachedEl.style.width = `${(cachedN / window_) * 100}%`;
-    freshEl.style.left = `${(cachedN / window_) * 100}%`;
-    freshEl.style.width = `${(fresh / window_) * 100}%`;
-    cachedEl.parentElement.style.setProperty("--used", `${usedPct}%`);
-    // growth ticks from recent completed requests
-    ticksEl.textContent = "";
-    for (const r of completed.slice(-8)) {
-      if (!r.context_tokens || !window_) continue;
-      const s = document.createElement("span");
-      s.style.left = `${Math.min(100, (r.context_tokens / window_) * 100)}%`;
-      ticksEl.appendChild(s);
-    }
-    set(
-      "ctx-label",
-      `${fmtK(total)} / ${fmtK(window_)} · last turn ${fmtK(fresh)} fresh` +
-        (last && last.cached_ratio != null
-          ? ` (${Math.round(last.cached_ratio * 100)}% cached)`
-          : "")
-    );
-  } else {
-    cachedEl.style.width = "0";
-    freshEl.style.width = "0";
-    set("ctx-label", "no request seen yet");
-  }
-
-  // live signals
   const prefillLive = m.prefill_tps;
-  set(
+  setD(
     "sg-prefill",
     m.phase === "prefill"
       ? prefillLive != null
@@ -596,21 +523,21 @@ function updateRail() {
         ? `${Math.round(last.prefill_tps)} tok/s (last)`
         : "–"
   );
-  set(
+  setD(
     "sg-decode",
     m.active && m.phase !== "prefill"
       ? m.tps != null
         ? `${m.tps.toFixed(1)} tok/s (live)`
         : "–"
-      : last
+      : last && last.avg_tps != null
         ? `${last.avg_tps.toFixed(1)} tok/s (last)`
         : "–"
   );
-  set("sg-e2e", last && last.e2e_tps != null ? `${Math.round(last.e2e_tps)} tok/s` : "–");
+  setD("sg-e2e", last && last.e2e_tps != null ? `${Math.round(last.e2e_tps)} tok/s` : "–");
   const cr = open && open.cached_ratio != null ? open.cached_ratio : last ? last.cached_ratio : null;
-  set("sg-cache", cr != null ? `${Math.round(cr * 100)}%` : "–");
-  set("sg-spec", m.spec_accept != null ? `${Math.round(m.spec_accept * 100)}%` : "–");
-  set(
+  setD("sg-cache", cr != null ? `${Math.round(cr * 100)}%` : "–");
+  setD("sg-spec", m.spec_accept != null ? `${Math.round(m.spec_accept * 100)}%` : "–");
+  setD(
     "sg-gpu",
     m.gpu_load && m.gpu_load.length
       ? m.gpu_load.map((g) => (g == null ? "–" : `${Math.round(g)}%`)).join(" · ")
@@ -618,10 +545,11 @@ function updateRail() {
   );
 }
 
-function updateRibbon() {
+// --- ribbon: agent events + request timeline ------------------------------------------
+
+function updateChips() {
   const m = mind;
   if (!m) return;
-
   const chipsEl = document.getElementById("event-chips");
   const events = (m.events || []).slice(-12).reverse();
   chipsEl.textContent = "";
@@ -635,7 +563,11 @@ function updateRibbon() {
     chip.title = new Date(e.t * 1000).toLocaleTimeString();
     chipsEl.appendChild(chip);
   }
+}
 
+function updateTimeline() {
+  const m = mind;
+  if (!m) return;
   const tlEl = document.getElementById("req-timeline");
   const completed = ((m.requests && m.requests.completed) || []).slice(-8).reverse();
   tlEl.textContent = "";
@@ -664,46 +596,7 @@ function updateRibbon() {
   }
 }
 
-// --- interactivity -------------------------------------------------------------------
-
-canvas.addEventListener("mousemove", (e) => {
-  mouse.x = e.clientX;
-  mouse.y = e.clientY;
-});
-canvas.addEventListener("mouseleave", () => {
-  mouse.x = -1;
-  mouse.y = -1;
-});
-
-function updateHover() {
-  hovered = null;
-  if (mouse.x >= 0) {
-    for (const r of rects) {
-      if (
-        mouse.x >= r.x && mouse.x <= r.x + r.w &&
-        mouse.y >= r.y && mouse.y <= r.y + r.h
-      ) {
-        hovered = r;
-        break;
-      }
-    }
-  }
-  if (!hovered) {
-    tooltipEl.hidden = true;
-    return;
-  }
-  const spec = mind && mind.spec_accept != null ? `${Math.round(mind.spec_accept * 100)}%` : "–";
-  const lines = hovered.lines.slice();
-  if (hovered.kind === "mtp") lines[0] = `speculative decoding · acceptance ${spec}`;
-  tooltipEl.hidden = false;
-  tooltipEl.style.left = `${Math.min(window.innerWidth - 300, mouse.x + 14)}px`;
-  tooltipEl.style.top = `${Math.min(window.innerHeight - 110, mouse.y + 14)}px`;
-  tooltipEl.innerHTML =
-    `<div class="tt-title" style="color:${hovered.color}">${hovered.title}</div>` +
-    lines.map((l) => `<div class="tt-dim">${l}</div>`).join("");
-}
-
-// --- main loop ------------------------------------------------------------------------
+// --- main loop -------------------------------------------------------------------------
 
 function frame(nowMs) {
   requestAnimationFrame(frame);
@@ -711,13 +604,12 @@ function frame(nowMs) {
   const dt = Math.min(0.1, (nowMs - lastFrame) / 1000);
   lastFrame = nowMs;
   if (document.hidden || !W) return;
-  draw(now, dt);
-  updateHover();
+  drawFlow(now, dt);
 }
 
 window.addEventListener("resize", resize);
 resize();
 loadAnatomy().then(() => pollMind());
-setInterval(loadAnatomy, 30000); // model files rarely change; cheap anyway
+setInterval(loadAnatomy, 30000);
 setInterval(pollMind, 500);
 requestAnimationFrame(frame);

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Anatomy — live model structure</title>
+  <title>Anatomy — identity &amp; live flow</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/anatomy.css">
@@ -12,25 +12,36 @@
   <header class="anatomy-header">
     <a class="back-link" href="/">← dashboard</a>
     <h1>Anatomy</h1>
-    <span class="subtitle">live model structure</span>
+    <span class="subtitle">identity · flow · live signals</span>
     <span id="model-label" class="subtitle model-label"></span>
     <span id="phase-badge" class="phase-badge">connecting…</span>
   </header>
 
   <main class="anatomy-main">
-    <div class="stack-area"><canvas id="stack-canvas"></canvas></div>
+    <aside class="card" id="identity-card">
+      <h2 id="card-name">waiting for model…</h2>
+      <p id="card-arch" class="card-arch">&nbsp;</p>
+      <dl class="facts">
+        <div><dt>layers</dt><dd id="f-layers">—</dd></div>
+        <div><dt>experts</dt><dd id="f-experts">—</dd></div>
+        <div><dt>attention</dt><dd id="f-attention">—</dd></div>
+        <div><dt>context</dt><dd id="f-context">—</dd></div>
+        <div><dt>file</dt><dd id="f-file">—</dd></div>
+        <div><dt>draft head</dt><dd id="f-draft">—</dd></div>
+        <div><dt>vision</dt><dd id="f-vision">—</dd></div>
+      </dl>
+      <p class="disclaimer">
+        Facts are parsed from the model file (— means unknown); the flow is
+        driven by live server measurements. Neither is a map of internal
+        activations, which are not observable from outside the server.
+      </p>
+    </aside>
+
+    <section class="flow-area">
+      <canvas id="flow-canvas"></canvas>
+    </section>
 
     <aside class="rail">
-      <section class="rail-block">
-        <h2>Context window</h2>
-        <div class="ctx-bar" title="Share of the runtime context window used by the latest request">
-          <div id="ctx-cached" class="ctx-cached"></div>
-          <div id="ctx-fresh" class="ctx-fresh"></div>
-          <div id="ctx-ticks"></div>
-        </div>
-        <p id="ctx-label" class="ctx-label">no request seen yet</p>
-      </section>
-
       <section class="rail-block">
         <h2>Live signals</h2>
         <dl class="signals">
@@ -42,29 +53,19 @@
           <div><dt>gpu load</dt><dd id="sg-gpu">–</dd></div>
         </dl>
       </section>
-
-      <p class="disclaimer">
-        The skeleton is the model's real architecture, parsed from its GGUF
-        metadata (any local llama.cpp model — it adapts to whatever the file
-        declares); motion is driven by live server signals (phase, token rate,
-        cache reuse, speculative decoding). It is <strong>not</strong> a map of
-        internal activations, which are not observable from outside the server.
-      </p>
+      <section class="rail-block">
+        <h2>Agent events</h2>
+        <div id="event-chips" class="chips"><span class="chips-empty">none yet</span></div>
+      </section>
     </aside>
   </main>
 
   <section class="ribbon">
-    <div class="ribbon-block">
-      <h2>Agent events</h2>
-      <div id="event-chips" class="chips"><span class="chips-empty">none yet</span></div>
-    </div>
     <div class="ribbon-block ribbon-grow">
       <h2>Recent generations <span class="ribbon-note">prefill ▸ decode, width ∝ time</span></h2>
       <div id="req-timeline" class="timeline"><span class="chips-empty">none yet</span></div>
     </div>
   </section>
-
-  <div id="tooltip" class="tooltip" hidden></div>
 
   <script src="/anatomy.js"></script>
 </body>

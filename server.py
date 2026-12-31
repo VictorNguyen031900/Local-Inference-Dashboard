@@ -375,7 +375,7 @@ _GGUF_SCALARS = {
     10: ("<Q", 8), 11: ("<q", 8), 12: ("<d", 8),
 }
 
-_anatomy = {"data": None}
+_anatomy = {"data": None, "path": None}
 _anatomy_lock = threading.Lock()
 
 
@@ -421,22 +421,26 @@ def _parse_gguf_metadata(path):
 
 
 def _get_anatomy():
-    """Model metadata for the anatomy view (parsed once, cached).
+    """Model metadata for the anatomy view.
 
     Works for any llama.cpp GGUF model: the architecture prefix comes from
     ``general.architecture``, so qwen4exp / muse-glimmer / llama / etc. all
     parse the same way. Also notes a draft model (--model-draft) and a
-    sibling vision projector (mmproj-*.gguf) when present.
+    vision projector (--mmproj) when present.
+
+    The cache is keyed on the model file path: when Studio switches models
+    (llama-server restarts with a new -m), the next call re-parses.
     """
     with _anatomy_lock:
-        if _anatomy["data"] is not None:
-            return _anatomy["data"]
         with _inference_lock:
             target = _inference_state["target"]
         if target is None:
             target = _find_llama_server()
-        data = None
         path = (target or {}).get("path")
+        if path and _anatomy["data"] is not None and _anatomy["path"] == path:
+            return _anatomy["data"]
+
+        data = None
         if path:
             try:
                 meta = _parse_gguf_metadata(path) or {}
@@ -452,13 +456,21 @@ def _get_anatomy():
                         "general.name",
                         "general.size_label",
                         "general.context_length",
+                        "general.file_type",
                     ):
                         keep[k] = v
             if keep:
+                file_info = {}
+                try:
+                    st = Path(path).stat()
+                    file_info = {"name": Path(path).name, "bytes": st.st_size}
+                except OSError:
+                    pass
                 data = {
                     "model": (target or {}).get("model"),
                     "arch": arch,
                     "meta": keep,
+                    "file": file_info,
                 }
                 # Vision projector: authoritative if the server was started
                 # with --mmproj; otherwise look for mmproj-*.gguf next to the
@@ -466,7 +478,7 @@ def _get_anatomy():
                 # — snapshot entries are symlinks into hub/blobs/, and the
                 # mmproj lives beside them inside the snapshot tree.
                 data["vision"] = bool((target or {}).get("mmproj"))
-                if not data["vision"] and path:
+                if not data["vision"]:
                     try:
                         here = Path(path).parent
                         for d in (here, here.parent):
@@ -491,7 +503,9 @@ def _get_anatomy():
                             }
                     except (OSError, struct.error, ValueError, KeyError):
                         pass
+
         _anatomy["data"] = data
+        _anatomy["path"] = path
         return data
 
 
@@ -946,6 +960,10 @@ class StatsHandler(BaseHTTPRequestHandler):
         )
         payload["events"] = events
         payload["requests"] = payload_requests
+        # Let the page detect model switches (Studio restarts llama-server
+        # with a new -m) without waiting for the anatomy poll.
+        with _inference_lock:
+            payload["model_path"] = (_inference_state["target"] or {}).get("path")
         body = json.dumps(payload).encode("utf-8")
         self._send(200, "application/json", body)
 

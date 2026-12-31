@@ -29,17 +29,17 @@
   color: var(--text);
 }
 
+.subtitle {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
 .model-label {
   margin-left: auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 40%;
-}
-
-.subtitle {
-  color: var(--muted);
-  font-size: 0.8rem;
 }
 
 .phase-badge {
@@ -62,17 +62,76 @@
 
 .anatomy-main {
   flex: 1;
-  display: flex;
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr) 280px;
   min-height: 0;
 }
 
-.stack-area {
-  flex: 1;
+/* --- identity card ------------------------------------------------------ */
+
+.card {
+  border-right: 1px solid var(--card-border);
+  padding: 16px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.card h2 {
+  margin: 0;
+  font-size: 0.95rem;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.card-arch {
+  margin: 2px 0 14px;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.facts {
+  margin: 0;
+  display: grid;
+  gap: 7px;
+}
+
+.facts div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.8rem;
+}
+
+.facts dt {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.facts dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+
+.disclaimer {
+  margin: auto 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--card-border);
+  font-size: 0.7rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* --- flow canvas --------------------------------------------------------- */
+
+.flow-area {
   position: relative;
   min-width: 0;
 }
 
-#stack-canvas {
+#flow-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -80,9 +139,9 @@
   display: block;
 }
 
+/* --- right rail ---------------------------------------------------------- */
+
 .rail {
-  width: 300px;
-  flex-shrink: 0;
   border-left: 1px solid var(--card-border);
   padding: 14px 16px;
   overflow-y: auto;
@@ -96,52 +155,6 @@
   font-size: 0.85rem;
   color: var(--muted);
   font-weight: 500;
-}
-
-.ctx-bar {
-  position: relative;
-  height: 16px;
-  border: 1px solid var(--card-border);
-  border-radius: 5px;
-  background: rgba(35, 42, 53, 0.35);
-  overflow: hidden;
-}
-
-.ctx-cached,
-.ctx-fresh {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 0;
-}
-
-.ctx-cached {
-  background: #58a6ff55;
-}
-
-.ctx-fresh {
-  background: #3fb95099;
-}
-
-#ctx-ticks {
-  position: absolute;
-  inset: 0;
-}
-
-#ctx-ticks span {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: #d2992288;
-}
-
-.ctx-label {
-  margin: 6px 0 0;
-  font-size: 0.75rem;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
 }
 
 .signals {
@@ -166,33 +179,20 @@
   font-variant-numeric: tabular-nums;
 }
 
-.disclaimer {
-  margin: auto 0 0;
-  padding-top: 10px;
-  border-top: 1px solid var(--card-border);
-  font-size: 0.7rem;
-  line-height: 1.45;
-  color: var(--muted);
-}
+/* --- bottom ribbon (timeline) --------------------------------------------- */
 
 .ribbon {
   border-top: 1px solid var(--card-border);
   padding: 10px 20px 12px;
-  display: flex;
-  gap: 28px;
   height: 118px;
   flex-shrink: 0;
+  display: flex;
 }
 
 .ribbon-block {
   min-width: 0;
   display: flex;
   flex-direction: column;
-}
-
-.ribbon-block:first-child {
-  width: 340px;
-  flex-shrink: 0;
 }
 
 .ribbon-grow {
@@ -232,7 +232,7 @@
   font-size: 0.7rem;
   color: var(--muted);
   white-space: nowrap;
-  max-width: 160px;
+  max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -249,6 +249,59 @@
   flex-direction: column;
   gap: 4px;
   overflow-y: auto;
+}
+
+/* --- narrow viewports: stack the three registers -------------------------- */
+
+@media (max-width: 920px) {
+  .anatomy-page {
+    height: auto;
+    min-height: 100vh;
+    overflow: auto;
+  }
+
+  .anatomy-header {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .anatomy-header .subtitle:not(.model-label) {
+    display: none;
+  }
+
+  .model-label {
+    order: 5;
+    width: 100%;
+    max-width: 100%;
+    margin-left: 0;
+  }
+
+  .anatomy-main {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+  }
+
+  .card {
+    border-right: none;
+    border-bottom: 1px solid var(--card-border);
+  }
+
+  .flow-area {
+    height: 300px;
+    flex-shrink: 0;
+  }
+
+  .rail {
+    border-left: none;
+    border-top: 1px solid var(--card-border);
+    overflow: visible;
+  }
+
+  .ribbon {
+    height: auto;
+    max-height: 220px;
+  }
 }
 
 .tl-row {
@@ -276,26 +329,4 @@
 .tl-decode {
   background: #3fb95099;
   height: 100%;
-}
-
-.tooltip {
-  position: fixed;
-  z-index: 6;
-  pointer-events: none;
-  max-width: 280px;
-  padding: 8px 10px;
-  background: #171c24f5;
-  border: 1px solid var(--card-border);
-  border-radius: 8px;
-  font-size: 0.78rem;
-  line-height: 1.45;
-}
-
-.tooltip .tt-title {
-  font-weight: 600;
-  margin-bottom: 2px;
-}
-
-.tooltip .tt-dim {
-  color: var(--muted);
 }
