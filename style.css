@@ -204,6 +204,19 @@ h1 {
   white-space: nowrap;
 }
 
+/* "of which model" sub-lines on the memory and GPU cards */
+.mem-model,
+.gpu-model-mem {
+  margin: 6px 0 0;
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-height: 1em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .bar {
   height: 10px;
   border-radius: 5px;

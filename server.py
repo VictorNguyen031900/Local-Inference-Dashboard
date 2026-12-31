@@ -4,6 +4,8 @@
 Run:  python3 server.py
 Then open http://localhost:8000 in a browser.
 
+Set PORT to run alongside another instance:  PORT=8001 python3 server.py
+
 Uses only the Python standard library. GPU stats come from nvidia-smi,
 CPU and memory stats from /proc, and model activity from the llama-server
 that Unsloth Studio runs. A background thread samples every 2 seconds and
@@ -11,6 +13,7 @@ keeps a 10-minute history for the dashboard's activity charts.
 """
 
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -24,7 +27,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HOST = "127.0.0.1"
-PORT = 8000
+try:
+    PORT = int(os.environ.get("PORT", "8000"))
+except ValueError:
+    sys.exit("PORT must be a number — e.g. PORT=8001 python3 server.py")
 CPU_SAMPLE_INTERVAL = 0.2  # seconds between the two /proc/stat samples
 
 ROOT = Path(__file__).resolve().parent
@@ -127,6 +133,72 @@ def get_memory():
     }
 
 
+def get_process_rss_mb(pid):
+    """Resident set size of a process in MB, from /proc/<pid>/status."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def get_model_memory(pid):
+    """Memory held by the model process: per-GPU VRAM and system RAM.
+
+    VRAM comes from nvidia-smi's per-process accounting, which attributes
+    exact bytes to this pid on each GPU. rss_mb is the process resident set
+    — with an mmap'd model file that includes file-backed pages, so it is
+    an upper bound on the process's private RAM, not a weights-only figure.
+    """
+    vram_by_gpu = {}
+    try:
+        index_by_uuid = {}
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip())
+        for line in result.stdout.strip().splitlines():
+            idx, _, uuid = line.partition(",")
+            index_by_uuid[uuid.strip()] = int(idx.strip())
+
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=gpu_uuid,pid,used_gpu_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip())
+        for line in result.stdout.strip().splitlines():
+            fields = [field.strip() for field in line.split(",")]
+            if len(fields) != 3:
+                continue
+            uuid, proc_pid, used = fields
+            try:
+                if int(proc_pid) != pid:
+                    continue
+                mb = _to_number(used)
+                idx = index_by_uuid.get(uuid)
+            except ValueError:
+                continue
+            if idx is not None and mb is not None:
+                vram_by_gpu[idx] = vram_by_gpu.get(idx, 0) + mb
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        vram_by_gpu = {}
+    return {"pid": pid, "vram_mb": vram_by_gpu, "rss_mb": get_process_rss_mb(pid)}
+
+
 # --- Inference metrics (Unsloth Studio's llama-server) -------------------
 
 DISCOVERY_TTL = 60.0  # seconds; llama-server's port can change between runs
@@ -200,6 +272,7 @@ def _find_llama_server():
             continue
 
         return {
+            "pid": int(pid_dir.name),
             "url": f"http://127.0.0.1:{port}",
             "key": api_key,
             "model": alias or model,
@@ -824,6 +897,11 @@ def _collect_sample(inference=None):
     cpu = get_cpu_load_pct()  # includes the 0.2 s sampling window
     mem = get_memory()
 
+    # Attribute model memory to the llama-server process, when one is found.
+    with _inference_lock:
+        pid = (_inference_state["target"] or {}).get("pid")
+    mem["model"] = get_model_memory(pid) if pid else None
+
     slim = {
         "t": time.time(),
         "g": [gpu["load_pct"] for gpu in gpus],
@@ -1005,7 +1083,10 @@ def main():
     _collect_sample()  # first sample, so /stats has data immediately
     threading.Thread(target=_sampler_loop, daemon=True).start()
 
-    server = ThreadingHTTPServer((HOST, PORT), StatsHandler)
+    try:
+        server = ThreadingHTTPServer((HOST, PORT), StatsHandler)
+    except OSError:
+        sys.exit(f"port {PORT} already in use — try: PORT={PORT + 1} python3 server.py")
     print(f"GPUStats serving on http://{HOST}:{PORT}  (Ctrl+C to stop)")
     try:
         server.serve_forever()

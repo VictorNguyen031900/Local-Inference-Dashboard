@@ -24,6 +24,12 @@ python3 server.py
 Then open <http://localhost:8000>. The server binds to `127.0.0.1` only —
 nothing is exposed to the network.
 
+To run a second instance alongside the first, set `PORT`:
+
+```bash
+PORT=8001 python3 server.py   # → http://localhost:8001
+```
+
 ## Pages
 
 ### `/` — Dashboard

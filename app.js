@@ -8,6 +8,7 @@ const cpuValueEl = document.getElementById("cpu-value");
 const cpuBarEl = document.getElementById("cpu-bar");
 const memValueEl = document.getElementById("mem-value");
 const memBarEl = document.getElementById("mem-bar");
+const memModelEl = document.getElementById("mem-model");
 const inferModelEl = document.getElementById("infer-model");
 const tokValueEl = document.getElementById("tok-value");
 const inferStatusEl = document.getElementById("infer-status");
@@ -68,6 +69,7 @@ function buildGpuCard(gpu) {
         <span class="value" data-ref="vram"></span>
       </div>
       <div class="bar"><div class="bar-fill" data-ref="vram-bar"></div></div>
+      <p class="gpu-model-mem" data-ref="model-mem"></p>
     </div>
     <footer class="gpu-footer">
       <div class="stat">
@@ -91,7 +93,7 @@ function buildGpuCard(gpu) {
   return { card, refs };
 }
 
-function renderGpus(gpus) {
+function renderGpus(gpus, modelMem) {
   // Rebuild the cards only when the GPU count changes.
   if (gpuCards.length !== gpus.length) {
     gpuGrid.textContent = "";
@@ -115,6 +117,12 @@ function renderGpus(gpus) {
     refs.vram.textContent =
       `${formatGb(gpu.mem_used_mb)} / ${formatGb(gpu.mem_total_mb)} GB`;
     setBar(refs["vram-bar"], vramPct);
+
+    // Per-process VRAM attributed to the llama-server pid, when known.
+    const modelMb =
+      modelMem && modelMem.vram_mb ? modelMem.vram_mb[gpu.index] : undefined;
+    refs["model-mem"].textContent =
+      modelMb != null ? `of which model: ${formatGb(modelMb)} GB` : "";
 
     refs.power.textContent =
       gpu.power_draw_w === null ? "--" : `${gpu.power_draw_w.toFixed(1)} W`;
@@ -383,7 +391,7 @@ function render(data) {
     setStatus("waiting for first sample…", false);
     return;
   }
-  renderGpus(data.gpus);
+  renderGpus(data.gpus, data.memory && data.memory.model);
   renderInference(data.inference, data.requests);
 
   lastHistory = data.history || [];
@@ -401,6 +409,18 @@ function render(data) {
     memBarEl,
     mem.total_mb ? (mem.used_mb / mem.total_mb) * 100 : 0
   );
+
+  // Model's share of system RAM: the llama-server process's resident set.
+  const model = mem.model;
+  memModelEl.textContent =
+    model && model.rss_mb != null
+      ? `of which llama-server: ${formatGb(model.rss_mb)} GB`
+      : model
+        ? "of which llama-server: --"
+        : "";
+  memModelEl.title = model
+    ? "Resident memory (RSS) of the llama-server process. With an mmap'd model file this includes file-backed pages — an upper bound on its private RAM."
+    : "";
 }
 
 function setStatus(text, isError) {
