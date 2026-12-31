@@ -93,6 +93,12 @@ h1 {
   letter-spacing: 0.08em;
 }
 
+/* Device names keep their original case (nvme2n1p2, not NVME2N1P2). */
+#storage-device {
+  text-transform: none;
+  letter-spacing: 0.02em;
+}
+
 .metric + .metric {
   margin-top: 14px;
 }
@@ -206,7 +212,8 @@ h1 {
 
 /* "of which model" sub-lines on the memory and GPU cards */
 .mem-model,
-.gpu-model-mem {
+.gpu-model-mem,
+.storage-sub {
   margin: 6px 0 0;
   font-size: 0.72rem;
   color: var(--muted);
@@ -292,6 +299,9 @@ h1 {
 .legend-dot.g0  { background: #58a6ff; }
 .legend-dot.g1  { background: #d29922; }
 .legend-dot.g2  { background: #bc8cff; }
+.legend-dot.hi  { background: var(--green); }
+.legend-dot.mid { background: var(--amber); }
+.legend-dot.lo  { background: var(--red); }
 
 canvas {
   display: block;
@@ -346,5 +356,63 @@ canvas {
 .req-empty {
   margin: 8px 0 0;
   font-size: 0.85rem;
+  color: var(--muted);
+}
+
+/* --- model instances (multi-server comparison) ---------------------------- */
+
+.instances-card[hidden] {
+  display: none;
+}
+
+.instances-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+}
+
+.instance-card {
+  padding: 12px 14px;
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  background: rgba(35, 42, 53, 0.35);
+  min-width: 0;
+}
+
+.instance-card.primary {
+  border-color: #58a6ff55;
+}
+
+.instance-model {
+  font-weight: 600;
+  font-size: 0.85rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.instance-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.instance-tps {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.instance-vram {
+  margin-top: 6px;
+  font-size: 0.75rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.instances-note {
+  margin: 10px 0 0;
+  font-size: 0.72rem;
   color: var(--muted);
 }

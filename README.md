@@ -34,12 +34,24 @@ PORT=8001 python3 server.py   # → http://localhost:8001
 
 ### `/` — Dashboard
 
-- **GPU cards** — per-GPU load, VRAM used/total, power draw, temperature
-- **CPU & memory** — system load and RAM usage
+- **GPU cards** — per-GPU load, VRAM used/total with the model process's exact
+  per-GPU share ("of which model"), power draw, temperature
+- **CPU** — system load and temperature (kernel hardware monitor, no external
+  tools; `--` on machines without a CPU sensor)
+- **Memory** — RAM usage plus the llama-server process's resident share
+- **Storage** — the root filesystem: used/total, free space, and live
+  read/write MB/s from `/proc/diskstats` sector-counter deltas
 - **Inference** — prefill / decode / generation speeds (tok/s) with a live
   phase pill (prefill · decoding · idle)
 - **Activity charts** — 10-minute rolling window: token-rate area chart and
   per-GPU load lines (canvas, no chart libraries)
+- **KV-cache reuse chart** — one dot per completed request over the last 10
+  minutes, colored by reuse share (green ≥80%, amber 40–80%, red <40%);
+  discrete dots, no interpolation, so nothing is implied between requests
+- **Model instances** — a card per running `llama-server` (model, live phase,
+  decode rate, exact VRAM footprint from per-process accounting). Hidden
+  unless more than one server is running; launch extra servers by hand to
+  compare models side by side
 - **Request log** — every generation the server sees: prompt size, fresh vs
   cached tokens, prefill and decode rates, end-to-end tok/s, duration
 
@@ -94,13 +106,14 @@ The dashboard's own server (port 8000):
 | `/mind` | GET | Fast (500 ms) snapshot: phase, live tok/s, cache/spec ratios, context window, events, requests |
 | `/anatomy-data` | GET | Parsed GGUF metadata for the anatomy view (cached per model path; 503 if the model can't be read) |
 | `/pulse` | POST | `{"stage": "...", "detail": "..."}` — stage events for the agent ribbon (`input`, `memory`, `reasoning`, `knowledge`, `decision`, `response`) |
-| `/demo?tokens=N` | GET | Fires a throwaway generation (50–4000 tokens) so the views have activity to show |
 | `/brain` | GET | Retired symbolic view — redirects to `/anatomy` |
 
-The dashboard discovers the llama-server by scanning `/proc` for its command
-line (port, model, alias, `--mmproj`, `--model-draft`) and reads the API key
-from `~/.unsloth/studio/auth/`. Discovery is cached for 60 s and re-run
-automatically on fetch failure.
+The dashboard discovers **every** `llama-server` process by scanning `/proc`
+for its command line (port, model, alias, `--mmproj`, `--model-draft`) and
+reads the API key from `~/.unsloth/studio/auth/`. Discovery is cached for 60 s
+and re-run automatically on fetch failure. The first server found is the
+primary (rich stats, anatomy page); any others appear as live instance cards
+on the dashboard.
 
 ## How it samples
 
@@ -130,8 +143,8 @@ anatomy.css   anatomy styles
 
 ## Limitations
 
-- `llama-server` runs with `--parallel 1` (single slot), so any generation —
-  including `/demo` — queues behind whatever is already running.
+- `llama-server` runs with `--parallel 1` (single slot), so any generation
+  queues behind whatever is already running.
 - Sub-second requests can be under-recorded at the 0.5 s sampling cadence.
 - Expert-routing visualization (which of the 256 experts fire per token) is
   deliberately not included: it would require patching llama.cpp, and an

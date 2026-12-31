@@ -14,6 +14,7 @@ keeps a 10-minute history for the dashboard's activity charts.
 
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -115,6 +116,45 @@ def get_cpu_load_pct():
     return round(100.0 * busy / span, 1)
 
 
+CPU_HWMON_CHIPS = ("k10temp", "coretemp", "zenpower", "k8temp")
+CPU_TEMP_PREFERRED_LABELS = ("Tctl", "Tdie", "Package id 0")
+
+
+def get_cpu_temp_c():
+    """CPU temperature in °C from the kernel hardware monitor, or None.
+
+    Reads /sys/class/hwmon directly (no external tools). Prefers the CPU
+    chip's package sensor (Tctl / Tdie / "Package id 0"); falls back to the
+    hottest sensor on the chip. None on machines without a CPU sensor.
+    """
+    fallback = None
+    for hwmon in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+        try:
+            chip = (hwmon / "name").read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if chip not in CPU_HWMON_CHIPS:
+            continue
+        chip_max = None
+        for sensor in sorted(hwmon.glob("temp*_input")):
+            try:
+                value = int(sensor.read_text(encoding="utf-8").strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            label_file = sensor.with_name(sensor.name[: -len("_input")] + "_label")
+            try:
+                label = label_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                label = ""
+            if label in CPU_TEMP_PREFERRED_LABELS:
+                return round(value, 1)
+            if chip_max is None or value > chip_max:
+                chip_max = value
+        if chip_max is not None and (fallback is None or chip_max > fallback):
+            fallback = chip_max
+    return round(fallback, 1) if fallback is not None else None
+
+
 def get_memory():
     """Used/total system memory in MB, from /proc/meminfo."""
     info = {}
@@ -145,15 +185,13 @@ def get_process_rss_mb(pid):
     return None
 
 
-def get_model_memory(pid):
-    """Memory held by the model process: per-GPU VRAM and system RAM.
+def _nvidia_process_vram():
+    """{pid: {gpu_index: mb}} from a single nvidia-smi pass; {} on error.
 
-    VRAM comes from nvidia-smi's per-process accounting, which attributes
-    exact bytes to this pid on each GPU. rss_mb is the process resident set
-    — with an mmap'd model file that includes file-backed pages, so it is
-    an upper bound on the process's private RAM, not a weights-only figure.
+    Uses per-process compute-app accounting, which attributes exact VRAM to
+    each pid on each GPU (so several models on one machine are separable).
     """
-    vram_by_gpu = {}
+    vram = {}
     try:
         index_by_uuid = {}
         result = subprocess.run(
@@ -186,17 +224,119 @@ def get_model_memory(pid):
                 continue
             uuid, proc_pid, used = fields
             try:
-                if int(proc_pid) != pid:
-                    continue
+                proc_pid = int(proc_pid)
                 mb = _to_number(used)
                 idx = index_by_uuid.get(uuid)
             except ValueError:
                 continue
             if idx is not None and mb is not None:
-                vram_by_gpu[idx] = vram_by_gpu.get(idx, 0) + mb
+                vram.setdefault(proc_pid, {})
+                vram[proc_pid][idx] = vram[proc_pid].get(idx, 0) + mb
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        vram_by_gpu = {}
+        return {}
+    return vram
+
+
+def get_model_memory(pid):
+    """Memory held by the model process: per-GPU VRAM and system RAM.
+
+    VRAM comes from nvidia-smi's per-process accounting, which attributes
+    exact bytes to this pid on each GPU. rss_mb is the process resident set
+    — with an mmap'd model file that includes file-backed pages, so it is
+    an upper bound on the process's private RAM, not a weights-only figure.
+    """
+    vram_by_gpu = _nvidia_process_vram().get(pid, {})
     return {"pid": pid, "vram_mb": vram_by_gpu, "rss_mb": get_process_rss_mb(pid)}
+
+
+def get_all_model_memory(pids):
+    """{pid: {vram_mb, vram_total_mb, rss_mb}} for several pids, one nvidia-smi
+    pass. Used by the multi-instance view; pids with no GPU context get
+    vram_total_mb None."""
+    vram = _nvidia_process_vram()
+    out = {}
+    for pid in set(pids):
+        by_gpu = vram.get(pid, {})
+        out[pid] = {
+            "vram_mb": by_gpu,
+            "vram_total_mb": round(sum(by_gpu.values())) if by_gpu else None,
+            "rss_mb": get_process_rss_mb(pid),
+        }
+    return out
+
+
+SECTOR_BYTES = 512  # /proc/diskstats always counts 512-byte sectors
+_disk_prev = None  # (monotonic ts, {device: (read_sectors, write_sectors)})
+
+
+def _mount_for(path):
+    """(device source, mount point) of the mount holding path, via /proc/mounts."""
+    best = None
+    try:
+        with open("/proc/mounts", encoding="utf-8") as mounts:
+            for line in mounts:
+                fields = line.split()
+                if len(fields) < 2:
+                    continue
+                dev = fields[0]
+                mnt = fields[1].replace("\\040", " ")
+                if str(path).startswith(mnt) and (best is None or len(mnt) > len(best[1])):
+                    best = (dev, mnt)
+    except OSError:
+        pass
+    return best or (None, None)
+
+
+def get_storage():
+    """Capacity and live I/O of the filesystem holding the project root.
+
+    Capacity from shutil.disk_usage; read/write rates are sector-counter
+    deltas from /proc/diskstats over the sampling interval (~2 s window).
+    Rates are None until a second sample exists (no baseline yet).
+    """
+    usage = shutil.disk_usage(str(ROOT))
+    device, mount = _mount_for(ROOT)
+    name = device.rsplit("/", 1)[-1] if device and device.startswith("/dev/") else None
+
+    counts = None
+    try:
+        counts = {}
+        with open("/proc/diskstats", encoding="utf-8") as stats:
+            for line in stats:
+                fields = line.split()
+                if len(fields) < 10:
+                    continue
+                # fields: major minor name reads merges rsectors ms_read
+                #         writes merges wsectors ms_write ...
+                counts[fields[2]] = (int(fields[5]), int(fields[9]))
+    except (OSError, ValueError):
+        pass
+
+    global _disk_prev
+    now = time.monotonic()
+    read_mbps = write_mbps = None
+    if counts and name and name in counts:
+        prev = _disk_prev
+        if prev and now > prev[0] and name in prev[1]:
+            elapsed = now - prev[0]
+            read_mbps = max(
+                0.0, round((counts[name][0] - prev[1][name][0]) * SECTOR_BYTES / 1e6 / elapsed, 1)
+            )
+            write_mbps = max(
+                0.0, round((counts[name][1] - prev[1][name][1]) * SECTOR_BYTES / 1e6 / elapsed, 1)
+            )
+    if counts:
+        _disk_prev = (now, counts)
+
+    return {
+        "device": name,
+        "mount": mount,
+        "total_bytes": usage.total,
+        "used_bytes": usage.used,
+        "free_bytes": usage.free,
+        "read_mbps": read_mbps,
+        "write_mbps": write_mbps,
+    }
 
 
 # --- Inference metrics (Unsloth Studio's llama-server) -------------------
@@ -205,13 +345,70 @@ DISCOVERY_TTL = 60.0  # seconds; llama-server's port can change between runs
 AUTH_KEY_GLOB = "llama_api_key_*"
 
 _inference_state = {
-    "target": None,     # {"url", "key", "model"} of the running llama-server
+    "target": None,     # first discovered llama-server (the "primary")
+    "targets": [],      # every discovered llama-server, in scan order
     "ts": 0.0,          # when the target was last discovered
     "decoded": 0,       # last observed total of n_decoded across all slots
     "decoded_ts": 0.0,  # when that was observed (monotonic clock)
     "last_rate": None,  # most recent measured tok/s, kept for the idle display
 }
 _inference_lock = threading.Lock()
+
+# Multi-instance support. Rates are tracked per server URL; VRAM is cached
+# from a slow-cadence nvidia-smi pass (see _collect_sample) so the fast
+# sampler never shells out to nvidia-smi itself. Both are only touched from
+# the sampler thread, so no lock is needed around the caches.
+_instance_lock = threading.Lock()
+_instance_rates = {}    # url -> {"decoded", "decoded_ts", "last_rate"}
+_instance_mem_cache = {}  # pid -> {"vram_mb", "vram_total_mb", "rss_mb"}
+
+
+def _sample_instance(target, now):
+    """Lightweight live summary for one llama-server (phase + decode rate).
+
+    Used for every discovered instance so the multi-instance view is uniform.
+    The primary instance's richer stats are computed separately in
+    _sample_inference; this only reads /slots (cheap) and derives the rate
+    from the n_decoded counter delta, exactly like _windowed_tps.
+    """
+    url = target["url"]
+    with _instance_lock:
+        st = _instance_rates.setdefault(
+            url, {"decoded": 0, "decoded_ts": 0.0, "last_rate": None}
+        )
+    try:
+        active, decoded, _slot = _get_slots(target)
+    except (urllib.error.URLError, OSError, ValueError):
+        return {
+            "model": target["model"], "phase": "error",
+            "tps": None, "active": False, "pid": target["pid"],
+        }
+
+    tps = None
+    if active is not None:
+        with _instance_lock:
+            if (
+                st["decoded_ts"] > 0
+                and now > st["decoded_ts"]
+                and decoded > st["decoded"]
+            ):
+                tps = (decoded - st["decoded"]) / (now - st["decoded_ts"])
+                st["last_rate"] = tps
+            st["decoded"] = decoded
+            st["decoded_ts"] = now
+            if tps is None and active:
+                tps = st["last_rate"]
+
+    if active is None:
+        phase = "error"
+    elif active:
+        phase = "decoding" if decoded > 0 else "prefill"
+    else:
+        phase = "idle"
+    return {
+        "model": target["model"], "phase": phase,
+        "tps": tps, "active": bool(active), "pid": target["pid"],
+    }
 
 
 def _read_cmdline(pid_dir):
@@ -222,10 +419,12 @@ def _read_cmdline(pid_dir):
     return [arg for arg in raw.decode("utf-8", "replace").split("\0") if arg]
 
 
-def _find_llama_server():
-    """Locate the llama-server process started by Unsloth Studio.
+def _find_llama_servers():
+    """Locate every llama-server process (Unsloth Studio's, or hand-launched).
 
-    Returns {"url": ..., "key": ..., "model": ...} or None if not running.
+    Returns a list of {"pid", "url", "key", "model", "path", "draft",
+    "mmproj"} dicts in /proc scan order; empty when none is running. Several
+    can run at once — e.g. comparing models — each on its own port.
     """
     api_key = None
     auth_dir = Path.home() / ".unsloth" / "studio" / "auth"
@@ -243,6 +442,7 @@ def _find_llama_server():
             if api_key:
                 break
 
+    servers = []
     for pid_dir in Path("/proc").glob("[0-9]*"):
         argv = _read_cmdline(pid_dir)
         if not argv or Path(argv[0]).name != "llama-server":
@@ -271,7 +471,7 @@ def _find_llama_server():
         if port is None:
             continue
 
-        return {
+        servers.append({
             "pid": int(pid_dir.name),
             "url": f"http://127.0.0.1:{port}",
             "key": api_key,
@@ -279,8 +479,14 @@ def _find_llama_server():
             "path": model_path,
             "draft": draft_path,
             "mmproj": mmproj_path,
-        }
-    return None
+        })
+    return servers
+
+
+def _find_llama_server():
+    """The first running llama-server, or None (single-instance callers)."""
+    servers = _find_llama_servers()
+    return servers[0] if servers else None
 
 
 def _fetch(target, path):
@@ -291,57 +497,6 @@ def _fetch(target, path):
     request = urllib.request.Request(f"{target['url']}{path}", headers=headers)
     with urllib.request.urlopen(request, timeout=3) as response:
         return response.read().decode("utf-8", "replace")
-
-
-def _demo_generation(target, tokens):
-    """Fire a throwaway generation so the anatomy view has activity to show.
-
-    Runs in a daemon thread; the output is discarded. The single slot in
-    llama-server queues this behind any real conversation, which is fine —
-    the dashboard just watches whatever the slot is doing.
-    """
-    body = json.dumps(
-        {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": "Count slowly from one to three hundred, "
-                    "one number per line.",
-                }
-            ],
-            "max_tokens": tokens,
-            "stream": False,
-        }
-    ).encode("utf-8")
-    request = urllib.request.Request(
-        f"{target['url']}/v1/chat/completions",
-        data=body,
-        headers={
-            "Authorization": f"Bearer {target['key']}",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        urllib.request.urlopen(request, timeout=600).read()
-    except (urllib.error.URLError, OSError):
-        pass
-
-
-def _start_demo(tokens):
-    """Kick off a demo generation; returns True if llama-server was found."""
-    now = time.monotonic()
-    with _inference_lock:
-        target = _inference_state["target"]
-        if target is None or now - _inference_state["ts"] >= DISCOVERY_TTL:
-            target = _find_llama_server()
-            _inference_state["target"] = target
-            _inference_state["ts"] = now
-    if target is None:
-        return False
-    threading.Thread(
-        target=_demo_generation, args=(target, tokens), daemon=True
-    ).start()
-    return True
 
 
 def _slot_decoded(slot):
@@ -770,8 +925,10 @@ def _sample_inference():
     with _inference_lock:
         target = _inference_state["target"]
         if target is None or now - _inference_state["ts"] >= DISCOVERY_TTL:
-            target = _find_llama_server()
+            servers = _find_llama_servers()
+            target = servers[0] if servers else None
             _inference_state["target"] = target
+            _inference_state["targets"] = servers
             _inference_state["ts"] = now
             _inference_state["decoded"] = 0
             _inference_state["decoded_ts"] = 0.0
@@ -802,6 +959,7 @@ def _sample_inference():
             "live_prefill_tps": None,
             "prompt_tokens": None,
             "error": "llama-server not running",
+            "instances": [],
         }
 
     active = None
@@ -870,6 +1028,32 @@ def _sample_inference():
         "error": error,
     }
 
+    # Per-instance summaries for the multi-instance view. The primary reuses
+    # the rich stats computed above; any additional servers get a light /slots
+    # poll. VRAM comes from the slow-cadence cache filled in _collect_sample.
+    with _inference_lock:
+        targets = list(_inference_state["targets"])
+    if not targets and target is not None:
+        targets = [target]
+    instances = []
+    if targets:
+        instances.append({
+            "model": target["model"],
+            "phase": phase,
+            "tps": live_tps if live_tps is not None else last_tps,
+            "active": bool(active),
+            "pid": target["pid"],
+            "primary": True,
+        })
+        for extra in targets[1:]:
+            summary = _sample_instance(extra, now)
+            summary["primary"] = False
+            instances.append(summary)
+    for inst in instances:
+        mem_info = _instance_mem_cache.get(inst["pid"])
+        inst["vram_total_mb"] = mem_info["vram_total_mb"] if mem_info else None
+        inst["rss_mb"] = mem_info["rss_mb"] if mem_info else None
+
     return {
         "found": True,
         "model": target["model"],
@@ -880,6 +1064,7 @@ def _sample_inference():
         "live_prefill_tps": live_prefill_tps,
         "prompt_tokens": _slot_hist["prompt"] or None,
         "error": error,
+        "instances": instances,
     }
 
 
@@ -895,12 +1080,22 @@ def _collect_sample(inference=None):
         gpu_error = str(exc)
 
     cpu = get_cpu_load_pct()  # includes the 0.2 s sampling window
+    cpu_temp = get_cpu_temp_c()
     mem = get_memory()
+    storage = get_storage()
 
-    # Attribute model memory to the llama-server process, when one is found.
+    # Attribute model memory to the llama-server process(es). The primary's
+    # per-GPU figure feeds the Memory/GPU cards; the full pid map is cached
+    # for the multi-instance view (read by the fast sampler, never fetched
+    # there). Both run at this slow cadence so nvidia-smi is not shelled out
+    # on every fast tick.
     with _inference_lock:
+        targets = list(_inference_state["targets"])
         pid = (_inference_state["target"] or {}).get("pid")
     mem["model"] = get_model_memory(pid) if pid else None
+    pids = [t["pid"] for t in targets if t.get("pid")]
+    global _instance_mem_cache
+    _instance_mem_cache = get_all_model_memory(pids) if pids else {}
 
     slim = {
         "t": time.time(),
@@ -912,7 +1107,9 @@ def _collect_sample(inference=None):
         "gpus": gpus,
         "gpu_error": gpu_error,
         "cpu_load_pct": cpu,
+        "cpu_temp_c": cpu_temp,
         "memory": mem,
+        "storage": storage,
         "inference": inference,
     }
 
@@ -962,7 +1159,7 @@ def _build_payload():
 
 class StatsHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        path, _, query = self.path.partition("?")
+        path = self.path.split("?", 1)[0]
         if path == "/stats":
             self._send_stats()
             return
@@ -977,18 +1174,6 @@ class StatsHandler(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "/anatomy")
             self.end_headers()
-            return
-        if path == "/demo":
-            params = urllib.parse.parse_qs(query)
-            try:
-                tokens = min(4000, max(50, int(params.get("tokens", ["800"])[0])))
-            except ValueError:
-                tokens = 800
-            if _start_demo(tokens):
-                body = json.dumps({"started": True, "tokens": tokens}).encode()
-                self._send(200, "application/json", body)
-            else:
-                self.send_error(503, "llama-server not running")
             return
 
         entry = STATIC_FILES.get(path)

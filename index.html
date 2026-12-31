@@ -30,6 +30,12 @@
           </div>
           <div class="bar"><div class="bar-fill" id="cpu-bar"></div></div>
         </div>
+        <div class="metric">
+          <div class="metric-head">
+            <span class="label">Temp</span>
+            <span class="value" id="cpu-temp-value">--</span>
+          </div>
+        </div>
       </article>
 
       <article class="card">
@@ -43,6 +49,31 @@
           </div>
           <div class="bar"><div class="bar-fill" id="mem-bar"></div></div>
           <p class="mem-model" id="mem-model"></p>
+        </div>
+      </article>
+
+      <article class="card">
+        <header class="card-header">
+          <h2>Storage</h2>
+          <span class="gpu-index" id="storage-device"></span>
+        </header>
+        <div class="metric">
+          <div class="metric-head">
+            <span class="label">Used</span>
+            <span class="value big" id="storage-value">--</span>
+          </div>
+          <div class="bar"><div class="bar-fill" id="storage-bar"></div></div>
+          <p class="storage-sub" id="storage-free"></p>
+        </div>
+        <div class="metric">
+          <div class="metric-head">
+            <span class="label">Read</span>
+            <span class="value" id="storage-read">--</span>
+          </div>
+          <div class="metric-head">
+            <span class="label">Write</span>
+            <span class="value" id="storage-write">--</span>
+          </div>
         </div>
       </article>
 
@@ -73,6 +104,19 @@
       </article>
     </section>
 
+    <!-- Only shown when more than one llama-server is running. -->
+    <section class="card instances-card" id="instances-card" aria-label="Model instances" hidden>
+      <header class="card-header">
+        <h2>Model instances</h2>
+        <span class="gpu-index" id="instances-count"></span>
+      </header>
+      <div class="instances-grid" id="instances-grid"></div>
+      <p class="instances-note">
+        One card per running llama-server. Launch extra servers by hand to
+        compare models side by side.
+      </p>
+    </section>
+
     <section class="card activity-card" aria-label="Model activity">
       <header class="card-header">
         <h2>Model activity</h2>
@@ -96,6 +140,18 @@
           </span>
         </div>
         <canvas id="gpu-chart"></canvas>
+      </div>
+
+      <div class="chart-block">
+        <div class="chart-title">
+          KV cache reuse per generation
+          <span class="legend">
+            <span class="legend-dot hi"></span>≥80%
+            <span class="legend-dot mid"></span>40–80%
+            <span class="legend-dot lo"></span>&lt;40%
+          </span>
+        </div>
+        <canvas id="cache-chart"></canvas>
       </div>
 
       <div class="req-log">

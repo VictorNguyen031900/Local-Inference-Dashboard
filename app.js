@@ -9,6 +9,16 @@ const cpuBarEl = document.getElementById("cpu-bar");
 const memValueEl = document.getElementById("mem-value");
 const memBarEl = document.getElementById("mem-bar");
 const memModelEl = document.getElementById("mem-model");
+const cpuTempEl = document.getElementById("cpu-temp-value");
+const storageDeviceEl = document.getElementById("storage-device");
+const storageValueEl = document.getElementById("storage-value");
+const storageBarEl = document.getElementById("storage-bar");
+const storageFreeEl = document.getElementById("storage-free");
+const storageReadEl = document.getElementById("storage-read");
+const storageWriteEl = document.getElementById("storage-write");
+const instancesCardEl = document.getElementById("instances-card");
+const instancesCountEl = document.getElementById("instances-count");
+const instancesGridEl = document.getElementById("instances-grid");
 const inferModelEl = document.getElementById("infer-model");
 const tokValueEl = document.getElementById("tok-value");
 const inferStatusEl = document.getElementById("infer-status");
@@ -20,6 +30,7 @@ const genValueEl = document.getElementById("gen-value");
 const genSubEl = document.getElementById("gen-sub");
 const tpsChartEl = document.getElementById("tps-chart");
 const gpuChartEl = document.getElementById("gpu-chart");
+const cacheChartEl = document.getElementById("cache-chart");
 const reqBodyEl = document.getElementById("req-body");
 const reqEmptyEl = document.getElementById("req-empty");
 
@@ -29,6 +40,7 @@ const PAD = { left: 40, right: 18, top: 8, bottom: 20 };
 const GPU_LINE_COLORS = ["#58a6ff", "#d29922", "#bc8cff"];
 
 let lastHistory = [];
+let lastRequests = []; // completed requests, for the cache-reuse chart
 
 let gpuCards = []; // [{ card, refs }, ...] built once per GPU set
 
@@ -340,9 +352,33 @@ function drawGpuChart(history) {
   }
 }
 
+function drawCacheChart(requests) {
+  const { ctx, w } = prepCanvas(cacheChartEl);
+  const b = drawFrame(ctx, w, 100, [0, 50, 100]);
+
+  // One dot per completed generation that reports a cache ratio. These are
+  // discrete, exactly-measured events — not a continuous signal — so they
+  // are plotted as dots, never interpolated into a line. Requests with no
+  // ratio (no prompt) are skipped rather than drawn as 0.
+  for (const r of requests) {
+    if (r.cached_ratio == null) continue;
+    if (r.start < b.now - HISTORY_SECONDS) continue;
+    const pct = r.cached_ratio * 100;
+    const x = timeToX(r.start, b);
+    const y = b.bottom - (pct / 100) * (b.bottom - b.top);
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, Math.PI * 2);
+    ctx.fillStyle = pct >= 80 ? "#3fb950" : pct >= 40 ? "#d8a02a" : "#f0564d";
+    ctx.globalAlpha = 0.85;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
 function drawCharts() {
   drawTpsChart(lastHistory);
   drawGpuChart(lastHistory);
+  drawCacheChart(lastRequests);
 }
 
 // --- Request log --------------------------------------------------------------
@@ -386,6 +422,62 @@ function renderRequests(requests) {
   reqEmptyEl.style.display = reqBodyEl.children.length ? "none" : "";
 }
 
+// --- Model instances (multi-server comparison) --------------------------------
+//
+// Hidden unless more than one llama-server is running. Each card shows the
+// model, its live phase, decode speed, and its exact VRAM footprint (from
+// nvidia-smi per-process accounting), so side-by-side models can be compared.
+
+function renderInstances(inference) {
+  const instances = (inference && inference.instances) || [];
+  if (instances.length < 2) {
+    instancesCardEl.hidden = true;
+    return;
+  }
+  instancesCardEl.hidden = false;
+  instancesCountEl.textContent = `${instances.length} running`;
+  instancesGridEl.textContent = "";
+
+  for (const inst of instances) {
+    const phase = inst.phase || "unknown";
+    const phaseClass =
+      phase === "prefill" || phase === "decoding" ? ` ${phase}` : "";
+    const tps = inst.tps != null ? `${inst.tps.toFixed(1)} tok/s` : "--";
+    const vram =
+      inst.vram_total_mb != null
+        ? `${formatGb(inst.vram_total_mb)} GB VRAM`
+        : "no GPU context";
+
+    const card = document.createElement("div");
+    card.className = "instance-card" + (inst.primary ? " primary" : "");
+
+    const name = document.createElement("div");
+    name.className = "instance-model";
+    name.textContent = inst.model || "unknown";
+    name.title = inst.model || "";
+
+    const meta = document.createElement("div");
+    meta.className = "instance-meta";
+    const pill = document.createElement("span");
+    pill.className = "phase-pill" + phaseClass;
+    pill.textContent = phase;
+    const speed = document.createElement("span");
+    speed.className = "instance-tps";
+    speed.textContent = tps;
+    meta.appendChild(pill);
+    meta.appendChild(speed);
+
+    const foot = document.createElement("div");
+    foot.className = "instance-vram";
+    foot.textContent = vram;
+
+    card.appendChild(name);
+    card.appendChild(meta);
+    card.appendChild(foot);
+    instancesGridEl.appendChild(card);
+  }
+}
+
 function render(data) {
   if (data.ready === false) {
     setStatus("waiting for first sample…", false);
@@ -393,14 +485,35 @@ function render(data) {
   }
   renderGpus(data.gpus, data.memory && data.memory.model);
   renderInference(data.inference, data.requests);
+  renderInstances(data.inference);
 
   lastHistory = data.history || [];
+  lastRequests = (data.requests && data.requests.completed) || [];
   renderRequests(data.requests);
   drawCharts();
 
   const cpu = data.cpu_load_pct;
   cpuValueEl.textContent = cpu === null ? "--" : `${cpu.toFixed(1)}%`;
   setBar(cpuBarEl, cpu);
+
+  const cpuTemp = data.cpu_temp_c;
+  cpuTempEl.textContent = cpuTemp == null ? "--" : `${cpuTemp.toFixed(1)} °C`;
+
+  const st = data.storage;
+  if (st) {
+    const totalMb = st.total_bytes / 1048576;
+    const usedMb = st.used_bytes / 1048576;
+    storageDeviceEl.textContent = st.device || "";
+    storageValueEl.textContent =
+      `${formatGb(usedMb)} / ${formatGb(totalMb)} GB`;
+    setBar(storageBarEl, totalMb ? (usedMb / totalMb) * 100 : 0);
+    storageFreeEl.textContent =
+      `${formatGb(st.free_bytes / 1048576)} GB free on ${st.mount || "?"}`;
+    storageReadEl.textContent =
+      st.read_mbps == null ? "--" : `${st.read_mbps.toFixed(1)} MB/s`;
+    storageWriteEl.textContent =
+      st.write_mbps == null ? "--" : `${st.write_mbps.toFixed(1)} MB/s`;
+  }
 
   const mem = data.memory;
   memValueEl.textContent =
