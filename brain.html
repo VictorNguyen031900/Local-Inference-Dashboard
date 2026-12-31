@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Mind — observable inference view</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/brain.css">
+</head>
+<body class="brain-page">
+  <header class="brain-header">
+    <a class="back-link" href="/">← dashboard</a>
+    <h1>AI mind</h1>
+    <span class="subtitle">observable inference view · symbolic layout</span>
+    <a class="back-link" href="/anatomy">anatomy view →</a>
+    <button id="demo-btn" class="demo-btn" title="Queue a throwaway generation so you can watch the pipeline light up">▶ demo generation</button>
+    <span id="phase-badge" class="phase-badge">connecting…</span>
+  </header>
+
+  <canvas id="brain-canvas"></canvas>
+
+  <aside id="legend" class="legend-panel">
+    <h2 id="legend-title">Live signals <span id="legend-caret">▾</span></h2>
+    <div id="legend-body">
+    <dl>
+      <div><dt>phase</dt><dd id="lg-phase">–</dd></div>
+      <div><dt>output tok/s</dt><dd id="lg-tps">–</dd></div>
+      <div><dt>cache reuse</dt><dd id="lg-cache">–</dd></div>
+      <div><dt>spec acceptance</dt><dd id="lg-spec">–</dd></div>
+      <div><dt>gpu load</dt><dd id="lg-gpu">–</dd></div>
+      <div><dt>last event</dt><dd id="lg-event">–</dd></div>
+    </dl>
+    </div>
+  </aside>
+
+  <p class="mind-caption">
+    symbolic layout · glow and flow driven by observable server signals
+    (phase, token rate, cache reuse, spec acceptance, agent events) —
+    not the model's internal activations
+  </p>
+
+  <div id="tooltip" class="tooltip" hidden></div>
+
+  <script src="/brain.js"></script>
+</body>
+</html>
