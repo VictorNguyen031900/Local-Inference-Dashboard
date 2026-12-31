@@ -13,7 +13,7 @@
     <a class="back-link" href="/">← dashboard</a>
     <h1>Anatomy</h1>
     <span class="subtitle">live model structure</span>
-    <a class="back-link view-toggle" href="/brain">◉ symbolic view →</a>
+    <span id="model-label" class="subtitle model-label"></span>
     <span id="phase-badge" class="phase-badge">connecting…</span>
   </header>
 
@@ -45,7 +45,8 @@
 
       <p class="disclaimer">
         The skeleton is the model's real architecture, parsed from its GGUF
-        metadata; motion is driven by live server signals (phase, token rate,
+        metadata (any local llama.cpp model — it adapts to whatever the file
+        declares); motion is driven by live server signals (phase, token rate,
         cache reuse, speculative decoding). It is <strong>not</strong> a map of
         internal activations, which are not observable from outside the server.
       </p>

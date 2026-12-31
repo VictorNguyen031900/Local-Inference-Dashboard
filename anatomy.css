@@ -29,8 +29,12 @@
   color: var(--text);
 }
 
-.view-toggle {
+.model-label {
   margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 40%;
 }
 
 .subtitle {

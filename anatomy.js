@@ -15,11 +15,13 @@ const phaseBadge = document.getElementById("phase-badge");
 
 const C = {
   recurrent: "#39c5cf",
+  sliding: "#f0883e",
   full: "#58a6ff",
   moe: "#d29922",
   shared: "#bc8cff",
   embed: "#3fb950",
   mtp: "#3fb950",
+  vision: "#db61a2",
   dim: "#939cab",
   grid: "#232a35",
 };
@@ -41,7 +43,18 @@ let anim = { prefill: 0, decode: 0 }; // smoothed activity levels
 async function loadAnatomy() {
   try {
     const res = await fetch("/anatomy-data", { cache: "no-store" });
-    if (res.ok) meta = await res.json();
+    if (res.ok) {
+      meta = await res.json();
+      const I = info();
+      const bits = [];
+      if (meta.model) bits.push(meta.model);
+      if (meta.arch) bits.push(meta.arch);
+      if (I && I.n) bits.push(`${I.n} layers`);
+      if (I && I.experts) bits.push(`MoE ${I.experts}→${I.expertUsed}`);
+      else if (I && I.ffn) bits.push("dense");
+      const label = document.getElementById("model-label");
+      if (label) label.textContent = bits.join(" · ");
+    }
   } catch {
     /* retry on next poll */
   }
@@ -60,36 +73,83 @@ async function pollMind() {
   }
 }
 
-// --- layer model ----------------------------------------------------------------
+// --- model model ----------------------------------------------------------------
+
+// Everything here derives from the parsed GGUF metadata served by /anatomy-data:
+// {model, arch, meta, vision?, draft?}. meta keys are "<arch>.*", so this works
+// for any llama.cpp architecture — qwen4exp, muse-glimmer, llama, and so on.
+// Features the model doesn't have simply don't render.
+
+function info() {
+  if (!meta) return null;
+  const m = meta.meta;
+  const p = `${meta.arch}.`;
+  const recurrent = m[p + "attention.recurrent_layers"] || null;
+  const slidingPat = m[p + "attention.sliding_window_pattern"] || null;
+  return {
+    n: m[p + "block_count"] || 0,
+    heads: m[p + "attention.head_count"] || 0,
+    kv: m[p + "attention.head_count_kv"] || 0,
+    experts: m[p + "expert_count"] || 0,
+    expertUsed: m[p + "expert_used_count"] || 0,
+    ffn: m[p + "feed_forward_length"] || 0,
+    indexer: m[p + "attention.indexer.top_k"] || 0,
+    mtp: m[p + "nextn_predict_layers"] || 0,
+    slidingWin: m[p + "attention.sliding_window"] || 0,
+    recurrent,
+    slidingPat,
+    compress: m[p + "attention.compress_ratios"] || null,
+    ple: m[p + "ple.layers"] || null,
+    interval: m[p + "full_attention_interval"] || 0,
+    attnMode: recurrent ? "recurrent" : slidingPat ? "sliding" : "uniform",
+  };
+}
 
 function layers() {
-  if (!meta) return [];
-  const m = meta.meta;
-  const n = m["qwen4exp.block_count"] || 0;
-  const recurrent = m["qwen4exp.attention.recurrent_layers"] || [];
-  const compress = m["qwen4exp.attention.compress_ratios"] || [];
-  const ple = m["qwen4exp.ple.layers"] || [];
+  const I = info();
+  if (!I) return [];
   const out = [];
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < I.n; i++) {
+    let type = "full";
+    if (I.attnMode === "recurrent") type = I.recurrent[i] ? "recurrent" : "full";
+    else if (I.attnMode === "sliding") type = I.slidingPat[i] ? "sliding" : "full";
     out.push({
       index: i,
-      recurrent: !!recurrent[i],
-      compress: compress[i] || 0,
-      ple: ple.includes(i),
+      type,
+      compress: I.compress ? I.compress[i] || 0 : 0,
+      ple: I.ple ? I.ple.includes(i) : false,
     });
   }
   return out;
 }
 
-function moeInfo() {
-  const m = meta ? meta.meta : {};
+// The head at the top of the stack: built-in MTP, an external draft model
+// (--model-draft, e.g. Muse Glimmer's DFlash drafter), or a plain output head.
+function headInfo() {
+  const I = info();
+  if (!I) return null;
+  if (I.mtp) {
+    return {
+      title: "MTP draft head",
+      lines: ["built-in multi-token prediction", "flicker = live acceptance rate"],
+      label: "MTP head",
+    };
+  }
+  if (meta && meta.draft) {
+    const d = meta.draft;
+    return {
+      title: `${d.arch} draft head`,
+      lines: [
+        `separate draft model (${d.model})`,
+        "speculative decoding · flicker = live acceptance rate",
+      ],
+      label: `${d.arch} drafter`,
+    };
+  }
   return {
-    count: m["qwen4exp.expert_count"] || 0,
-    used: m["qwen4exp.expert_used_count"] || 0,
-    heads: m["qwen4exp.attention.head_count"] || 0,
-    kv: m["qwen4exp.attention.head_count_kv"] || 0,
-    indexer: m["qwen4exp.attention.indexer.top_k"] || 0,
-    mtp: m["qwen4exp.nextn_predict_layers"] || 0,
+    title: "Output head",
+    lines: ["next-token logits", "no draft model loaded — plain autoregression"],
+    label: "output head",
   };
 }
 
@@ -109,8 +169,12 @@ function resize() {
 function layout() {
   const ls = layers();
   const n = ls.length || 41;
-  const topM = 74; // MTP head + loop clearance
-  const botM = 64; // embedding + legend
+  const I = info();
+  const head = headInfo();
+  const vision = !!(meta && meta.vision);
+  const moe = I && I.experts > 0;
+  const topM = 74; // head + loop clearance
+  const botM = vision ? 78 : 64; // embedding (+ vision block) + legend
   const stackH = Math.max(60, H - topM - botM);
   const gap = Math.min(3, stackH / n * 0.25);
   const barH = Math.max(2, stackH / n - gap);
@@ -126,17 +190,23 @@ function layout() {
     // layer 0 at the bottom, growing upward
     const y = embedY - (i + 1) * (barH + gap) - 6;
     positions.push(y);
-    const L = ls[i] || { index: i, recurrent: true, compress: 0, ple: false };
-    const color = L.recurrent ? C.recurrent : C.full;
-    const lines = [
-      L.recurrent
-        ? "recurrent (linear) attention"
-        : `full attention · KV ×${L.compress || 1} compressed`,
-      `MoE ${moeInfo().count}→${moeInfo().used} + shared expert`,
-    ];
-    if (!L.recurrent) {
+    const L = ls[i] || { index: i, type: "full", compress: 0, ple: false };
+    const color =
+      L.type === "recurrent" ? C.recurrent : L.type === "sliding" ? C.sliding : C.full;
+    const lines = [];
+    if (L.type === "recurrent") lines.push("recurrent (linear) attention");
+    else if (L.type === "sliding")
+      lines.push(`sliding-window attention · window ${I.slidingWin}`);
+    else lines.push(L.compress ? `full attention · KV ×${L.compress} compressed` : "full attention");
+    if (moe) {
+      lines.push(`MoE ${I.experts}→${I.expertUsed} + shared expert`);
+    } else if (I && I.ffn) {
+      lines.push(`dense FFN · width ${I.ffn}`);
+    }
+    if (I && I.heads) {
       lines.push(
-        `GQA ${moeInfo().heads}/${moeInfo().kv} heads · indexer top-${moeInfo().indexer}`
+        `GQA ${I.heads}/${I.kv} heads` +
+          (I.indexer ? ` · indexer top-${I.indexer}` : "")
       );
     }
     if (L.ple) lines.push("PLE: per-layer input embedding");
@@ -152,6 +222,8 @@ function layout() {
       color,
     });
   }
+  const embedLines = ["all tokens start and end here"];
+  if (I && I.ple && I.ple.length) embedLines.push("PLE feeds a per-layer input into layer 1");
   rects.push({
     kind: "embed",
     x: cx - barW / 2 - 20,
@@ -159,21 +231,40 @@ function layout() {
     w: barW + 40,
     h: embedH,
     title: "Token embedding",
-    lines: ["all tokens start and end here", "PLE feeds a per-layer input into layer 1"],
+    lines: embedLines,
     color: C.embed,
   });
+  if (vision) {
+    rects.push({
+      kind: "vision",
+      x: cx - barW / 2 - 20,
+      y: embedY + embedH + 6,
+      w: barW + 40,
+      h: 8,
+      title: "Vision encoder (mmproj)",
+      lines: [
+        "image/video input projector",
+        "idle in text-only sessions — no activity is simulated",
+      ],
+      color: C.vision,
+    });
+  }
   rects.push({
     kind: "mtp",
     x: cx - 16,
     y: mtpY - 16,
     w: 32,
     h: 32,
-    title: "MTP draft head",
-    lines: ["speculative decoding", "flicker = live acceptance rate"],
+    title: head ? head.title : "Output head",
+    lines: head ? head.lines : ["next-token logits"],
     color: C.mtp,
   });
 
-  return { ls, n, cx, barW, barH, gap, positions, embedY, embedH, mtpY, stackTop: positions[positions.length - 1] };
+  return {
+    ls, n, cx, barW, barH, gap, positions, embedY, embedH, mtpY,
+    stackTop: positions[positions.length - 1],
+    moe, vision, head,
+  };
 }
 
 // --- drawing ------------------------------------------------------------------------
@@ -275,7 +366,8 @@ function draw(now, dt) {
     ctx.fillStyle = r.color;
     roundRect(r.x, r.y, r.w, r.h, 2);
     ctx.fill();
-    // MoE marker + shared-expert sliver
+    if (!L.moe) continue;
+    // MoE marker + shared-expert sliver (only when the model has experts)
     ctx.globalAlpha = alpha * 0.9;
     ctx.fillStyle = C.moe;
     ctx.fillRect(r.x + r.w + 4, r.y + r.h / 2 - 1.5, 3, 3);
@@ -288,7 +380,7 @@ function draw(now, dt) {
   for (const r of layerRects) {
     const Lr = ls[r.layerIndex];
     if (!Lr) continue;
-    if (!Lr.recurrent && Lr.compress) {
+    if (Lr.type !== "recurrent" && Lr.compress) {
       ctx.globalAlpha = 0.7;
       ctx.fillStyle = C.dim;
       ctx.textAlign = "left";
@@ -326,12 +418,19 @@ function draw(now, dt) {
     if (waveFlash > 0) waveFlash = Math.max(0, waveFlash - dt * 2.5);
   }
 
-  // --- embedding + MTP ---
+  // --- embedding + vision + head ---
   for (const r of rects) {
     if (r.kind === "embed") {
       ctx.globalAlpha = 0.5 + 0.5 * Math.max(anim.decode, anim.prefill * 0.6);
       ctx.fillStyle = r.color;
       roundRect(r.x, r.y, r.w, r.h, 3);
+      ctx.fill();
+    } else if (r.kind === "vision") {
+      // Static on purpose: we cannot observe image activity from outside,
+      // so this bar never fakes motion.
+      ctx.globalAlpha = 0.3;
+      ctx.fillStyle = r.color;
+      roundRect(r.x, r.y, r.w, r.h, 2);
       ctx.fill();
     } else if (r.kind === "mtp") {
       const glow = Math.min(1, tps / 100);
@@ -350,9 +449,17 @@ function draw(now, dt) {
   ctx.globalAlpha = 0.8;
   ctx.fillStyle = C.dim;
   ctx.font = "10px system-ui, sans-serif";
+  if (L.vision) {
+    // labels left of their bars (the vision block occupies the space below)
+    ctx.textAlign = "right";
+    ctx.fillText("embedding", L.cx - L.barW / 2 - 28, L.embedY + L.embedH / 2 + 3);
+    ctx.fillText("vision encoder", L.cx - L.barW / 2 - 28, L.embedY + L.embedH + 13);
+  } else {
+    ctx.textAlign = "center";
+    ctx.fillText("embedding", L.cx, L.embedY + 30);
+  }
   ctx.textAlign = "center";
-  ctx.fillText("embedding", L.cx, L.embedY + 30);
-  ctx.fillText("MTP head", L.cx, L.mtpY - 26);
+  ctx.fillText(L.head ? L.head.label : "output head", L.cx, L.mtpY - 26);
 
   drawLegend();
 
@@ -363,14 +470,22 @@ function draw(now, dt) {
 }
 
 function drawLegend() {
-  const m = moeInfo();
-  const items = [
-    [C.recurrent, "recurrent attention"],
-    [C.full, `full attention (every ${meta ? meta.meta["qwen4exp.full_attention_interval"] : 4}th)`],
-    [C.moe, `MoE ${m.count}→${m.used}`],
-    [C.shared, "shared expert"],
-    [C.embed, "embedding / PLE"],
-  ];
+  const I = info();
+  if (!I) return;
+  const items = [];
+  if (I.attnMode === "recurrent") items.push([C.recurrent, "recurrent attention"]);
+  if (I.attnMode === "sliding") items.push([C.sliding, `sliding window ${I.slidingWin}`]);
+  if (I.attnMode === "uniform") {
+    items.push([C.full, "attention"]);
+  } else {
+    items.push([C.full, I.interval ? `full attention (every ${I.interval}th)` : "full attention"]);
+  }
+  if (I.experts) {
+    items.push([C.moe, `MoE ${I.experts}→${I.expertUsed}`]);
+    items.push([C.shared, "shared expert"]);
+  }
+  items.push([C.embed, I.ple && I.ple.length ? "embedding / PLE" : "embedding"]);
+  if (meta && meta.vision) items.push([C.vision, "vision encoder"]);
   ctx.font = "10px system-ui, sans-serif";
   ctx.textAlign = "left";
   let x = 16;
@@ -420,7 +535,11 @@ function updateRail() {
   const last = completed.length ? completed[completed.length - 1] : null;
 
   // context window bar
-  const window_ = m.context_window || (meta ? meta.meta["qwen4exp.context_length"] : 0);
+  const arch = meta ? meta.arch : null;
+  const window_ =
+    m.context_window ||
+    (arch ? meta.meta[`${arch}.context_length`] : 0) ||
+    0;
   const rec = open || last;
   let total = rec ? rec.context_tokens : null;
   if (!total) {

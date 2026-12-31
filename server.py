@@ -35,9 +35,6 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-    "/brain": ("brain.html", "text/html; charset=utf-8"),
-    "/brain.js": ("brain.js", "text/javascript; charset=utf-8"),
-    "/brain.css": ("brain.css", "text/css; charset=utf-8"),
     "/anatomy": ("anatomy.html", "text/html; charset=utf-8"),
     "/anatomy.js": ("anatomy.js", "text/javascript; charset=utf-8"),
     "/anatomy.css": ("anatomy.css", "text/css; charset=utf-8"),
@@ -182,6 +179,8 @@ def _find_llama_server():
         port = None
         model = None
         model_path = None
+        draft_path = None
+        mmproj_path = None
         alias = None
         for i, arg in enumerate(argv):
             if arg == "--port" and i + 1 < len(argv):
@@ -191,6 +190,10 @@ def _find_llama_server():
             elif arg in ("-m", "--model") and i + 1 < len(argv):
                 model = Path(argv[i + 1]).name
                 model_path = argv[i + 1]
+            elif arg in ("-md", "--model-draft", "--draft-model") and i + 1 < len(argv):
+                draft_path = argv[i + 1]
+            elif arg == "--mmproj" and i + 1 < len(argv):
+                mmproj_path = argv[i + 1]
             elif arg == "--alias" and i + 1 < len(argv):
                 alias = argv[i + 1]
         if port is None:
@@ -201,6 +204,8 @@ def _find_llama_server():
             "key": api_key,
             "model": alias or model,
             "path": model_path,
+            "draft": draft_path,
+            "mmproj": mmproj_path,
         }
     return None
 
@@ -216,7 +221,7 @@ def _fetch(target, path):
 
 
 def _demo_generation(target, tokens):
-    """Fire a throwaway generation so the brain view has activity to show.
+    """Fire a throwaway generation so the anatomy view has activity to show.
 
     Runs in a daemon thread; the output is discarded. The single slot in
     llama-server queues this behind any real conversation, which is fine —
@@ -416,7 +421,13 @@ def _parse_gguf_metadata(path):
 
 
 def _get_anatomy():
-    """Model metadata for the anatomy view (parsed once, cached)."""
+    """Model metadata for the anatomy view (parsed once, cached).
+
+    Works for any llama.cpp GGUF model: the architecture prefix comes from
+    ``general.architecture``, so qwen4exp / muse-glimmer / llama / etc. all
+    parse the same way. Also notes a draft model (--model-draft) and a
+    sibling vision projector (mmproj-*.gguf) when present.
+    """
     with _anatomy_lock:
         if _anatomy["data"] is not None:
             return _anatomy["data"]
@@ -429,16 +440,57 @@ def _get_anatomy():
         if path:
             try:
                 meta = _parse_gguf_metadata(path) or {}
-            except (OSError, struct.error, ValueError):
+            except (OSError, struct.error, ValueError, KeyError):
                 meta = {}
-            keep = {
-                k: v
-                for k, v in meta.items()
-                if k.startswith("qwen4exp.")
-                or k in ("general.architecture", "general.context_length")
-            }
+            arch = meta.get("general.architecture")
+            keep = {}
+            if arch:
+                prefix = f"{arch}."
+                for k, v in meta.items():
+                    if k.startswith(prefix) or k in (
+                        "general.architecture",
+                        "general.name",
+                        "general.size_label",
+                        "general.context_length",
+                    ):
+                        keep[k] = v
             if keep:
-                data = {"model": (target or {}).get("model"), "meta": keep}
+                data = {
+                    "model": (target or {}).get("model"),
+                    "arch": arch,
+                    "meta": keep,
+                }
+                # Vision projector: authoritative if the server was started
+                # with --mmproj; otherwise look for mmproj-*.gguf next to the
+                # model file or at the snapshot root. Note: do NOT resolve()
+                # — snapshot entries are symlinks into hub/blobs/, and the
+                # mmproj lives beside them inside the snapshot tree.
+                data["vision"] = bool((target or {}).get("mmproj"))
+                if not data["vision"] and path:
+                    try:
+                        here = Path(path).parent
+                        for d in (here, here.parent):
+                            if any(d.glob("mmproj*.gguf")):
+                                data["vision"] = True
+                                break
+                    except OSError:
+                        pass
+                # Draft model for speculative decoding (e.g. Muse Glimmer's
+                # DFlash drafter): keep just enough to label the head.
+                draft_path = (target or {}).get("draft")
+                if draft_path:
+                    try:
+                        dmeta = _parse_gguf_metadata(draft_path) or {}
+                        darch = dmeta.get("general.architecture")
+                        if darch:
+                            data["draft"] = {
+                                "model": Path(draft_path).name,
+                                "arch": darch,
+                                "layers": dmeta.get(f"{darch}.block_count"),
+                                "context": dmeta.get(f"{darch}.context_length"),
+                            }
+                    except (OSError, struct.error, ValueError, KeyError):
+                        pass
         _anatomy["data"] = data
         return data
 
@@ -827,6 +879,12 @@ class StatsHandler(BaseHTTPRequestHandler):
             return
         if path == "/anatomy-data":
             self._send_anatomy()
+            return
+        if path == "/brain":
+            # Retired symbolic view -> anatomy view.
+            self.send_response(302)
+            self.send_header("Location", "/anatomy")
+            self.end_headers()
             return
         if path == "/demo":
             params = urllib.parse.parse_qs(query)
